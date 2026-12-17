@@ -1,0 +1,283 @@
+//! Vídeo o audio de un archivo: Media Foundation decodifica (MP4, MOV, MKV, MP3, WAV… lo que sepa Windows),
+//! convierte el vídeo a BGRA y el audio a 48 kHz estéreo float, y aquí se reproduce a su velocidad real.
+//! shortcut: como la webcam, el vídeo pasa por CPU (BGRA) y se sube a la GPU; el camino D3D/NV12 queda para
+//! cuando un vídeo 4K pese de verdad.
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use windows::{
+    Win32::{
+        Media::MediaFoundation::*,
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, StructuredStorage::PROPVARIANT},
+    },
+    core::{GUID, HSTRING, Result},
+};
+
+use crate::webcam::{copy_rows, unpack};
+
+const ANY: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+/// El audio se entrega un poco antes de su hora: el mezclador lo lee a su ritmo y así nunca se queda sin muestras.
+const AUDIO_LEAD: Duration = Duration::from_millis(80);
+/// Más de 1 s esperando en la cola de audio: nadie lo está leyendo (fuente «multimedia» quitada); se tira lo viejo.
+const AUDIO_MAX: usize = 48_000 * 2;
+
+/// Mandos y estado de un archivo que suena: los lee la ventana y los cambia el motor sin esperar al hilo.
+#[derive(Default)]
+pub struct MediaControl {
+    pub paused: AtomicBool,
+    /// Posición a la que saltar en ms (-1: ninguna); se atiende antes del siguiente fotograma.
+    seek_ms: AtomicI64,
+    pub pos_ms: AtomicU64,
+    pub dur_ms: AtomicU64,
+}
+
+impl MediaControl {
+    pub fn seek(&self, ms: u64) {
+        self.seek_ms.store(ms as i64, Ordering::Relaxed);
+    }
+}
+
+/// Un archivo reproduciéndose en su propio hilo. Se para al soltarlo.
+pub struct MediaFile {
+    pub size: Option<(u32, u32)>,
+    pub has_audio: bool,
+    pub control: Arc<MediaControl>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MediaFile {
+    /// `on_frame(ancho, alto, BGRA de arriba abajo)` con cada fotograma a su hora; el audio (48 kHz estéreo
+    /// intercalado) se añade a `audio`. Con `repeat` vuelve a empezar al acabar; si no, se queda en el último fotograma.
+    pub fn start(path: &str, repeat: bool, audio: Arc<Mutex<VecDeque<f32>>>, on_frame: impl FnMut(u32, u32, &[u8]) + Send + 'static) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (s, path) = (stop.clone(), path.to_string());
+        let control = Arc::new(MediaControl { seek_ms: AtomicI64::new(-1), ..Default::default() });
+        let c = control.clone();
+        let thread = thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
+            match open(&path) {
+                Ok(r) => {
+                    let _ = tx.send(Ok((r.size, r.has_audio)));
+                    c.dur_ms.store(r.dur_ms, Ordering::Relaxed);
+                    play(r, &path, repeat, &s, &c, &audio, on_frame);
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        });
+        let (size, has_audio) = rx.recv().map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))??;
+        Ok(Self { size, has_audio, control, stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for MediaFile {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Reader {
+    reader: IMFSourceReader,
+    size: Option<(u32, u32)>,
+    has_audio: bool,
+    dur_ms: u64,
+}
+
+fn open(path: &str) -> Result<Reader> {
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.unwrap();
+        // el lector convierte YUV → RGB32 él solo
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), &attrs)?;
+        let _ = reader.SetStreamSelection(ANY, false);
+        let video = (|| -> Result<(u32, u32)> {
+            reader.SetStreamSelection(VIDEO, true)?;
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            reader.SetCurrentMediaType(VIDEO, None, &t)?;
+            Ok(unpack(reader.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)?))
+        })();
+        if video.is_err() {
+            let _ = reader.SetStreamSelection(VIDEO, false);
+        }
+        let audio = (|| -> Result<()> {
+            reader.SetStreamSelection(AUDIO, true)?;
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+            t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
+            t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)?;
+            t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 8)?;
+            reader.SetCurrentMediaType(AUDIO, None, &t)
+        })();
+        if audio.is_err() {
+            let _ = reader.SetStreamSelection(AUDIO, false);
+        }
+        if video.is_err() && audio.is_err() {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "el archivo no tiene vídeo ni audio que Windows sepa leer"));
+        }
+        let source = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
+        // un MP4 fragmentado (las grabaciones de esta app) no la trae: se sabe al acabar la primera vuelta
+        let dur_ms = reader.GetPresentationAttribute(source, &MF_PD_DURATION).ok().and_then(|v| u64::try_from(&v).ok()).map_or(0, |d| d / 10_000);
+        Ok(Reader { reader, size: video.ok(), has_audio: audio.is_ok(), dur_ms })
+    }
+}
+
+/// Duerme hasta `t` en trozos cortos para enterarse a tiempo de la parada. false = hay que parar.
+fn sleep_until(t: Instant, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= t {
+            return true;
+        }
+        thread::sleep((t - now).min(Duration::from_millis(20)));
+    }
+}
+
+fn play(mut r: Reader, path: &str, repeat: bool, stop: &AtomicBool, control: &MediaControl, audio: &Mutex<VecDeque<f32>>, mut on_frame: impl FnMut(u32, u32, &[u8])) {
+    let mut px = Vec::new();
+    let mut origin = Instant::now();
+    let streams = r.size.is_some() as usize + r.has_audio as usize;
+    let (mut ended, mut end_ts) = (0usize, 0i64);
+    let mut major: Vec<(u32, GUID)> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let seek = control.seek_ms.swap(-1, Ordering::Relaxed);
+        if seek >= 0 {
+            // el lector salta al fotograma clave anterior: lo que quede antes llega tarde y se salta solo
+            if let Err(e) = unsafe { r.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(seek * 10_000)) } {
+                log::warn!("{path}: no se pudo ir a {} s ({e})", seek / 1000);
+            }
+            (origin, ended, end_ts) = (Instant::now() - Duration::from_millis(seek as u64), 0, 0);
+            audio.lock().unwrap().clear();
+            control.pos_ms.store(seek as u64, Ordering::Relaxed);
+        }
+        if control.paused.load(Ordering::Relaxed) {
+            // en pausa el reloj del archivo no avanza: al seguir, todo llega a su hora
+            let t = Instant::now();
+            while control.paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) && control.seek_ms.load(Ordering::Relaxed) < 0 {
+                thread::sleep(Duration::from_millis(20));
+            }
+            origin += t.elapsed();
+            continue;
+        }
+        let (mut idx, mut flags, mut ts, mut sample) = (0u32, 0u32, 0i64, None);
+        if let Err(e) = unsafe { r.reader.ReadSample(ANY, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample)) } {
+            log::warn!("{path}: error al leer ({e})");
+            return;
+        }
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            log::warn!("{path}: error al decodificar");
+            return;
+        }
+        if let Some(s) = &sample {
+            end_ts = end_ts.max(ts + unsafe { s.GetSampleDuration() }.unwrap_or(0));
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            ended += 1;
+            if ended < streams {
+                continue;
+            }
+            if control.dur_ms.load(Ordering::Relaxed) == 0 {
+                control.dur_ms.store(end_ts.max(0) as u64 / 10_000, Ordering::Relaxed);
+            }
+            if !repeat {
+                // la capa se queda con el último fotograma hasta que se pida volver a empezar o ir a otro punto
+                while !stop.load(Ordering::Relaxed) && control.seek_ms.load(Ordering::Relaxed) < 0 {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+            // otra vuelta: se reabre (más simple que buscar el principio) y el reloj sigue donde acabó
+            let at = origin + Duration::from_nanos(end_ts.max(0) as u64 * 100);
+            if !sleep_until(at, stop) {
+                return;
+            }
+            match open(path) {
+                Ok(n) => r = n,
+                Err(e) => {
+                    log::warn!("{path}: no se pudo volver a empezar ({e})");
+                    return;
+                }
+            }
+            (origin, ended, end_ts) = (at, 0, 0);
+            continue;
+        }
+        let Some(sample) = sample else { continue };
+        let kind = match major.iter().find(|m| m.0 == idx) {
+            Some(m) => m.1,
+            None => {
+                let g = unsafe { r.reader.GetCurrentMediaType(idx).and_then(|t| t.GetGUID(&MF_MT_MAJOR_TYPE)) }.unwrap_or_default();
+                major.push((idx, g));
+                g
+            }
+        };
+        let due = origin + Duration::from_nanos(ts.max(0) as u64 * 100);
+        control.pos_ms.store(ts.max(0) as u64 / 10_000, Ordering::Relaxed);
+        if kind == MFMediaType_Audio {
+            if !sleep_until(due.checked_sub(AUDIO_LEAD).unwrap_or(due), stop) {
+                return;
+            }
+            push_audio(&sample, audio);
+        } else if let Some((w, h)) = r.size {
+            if !sleep_until(due, stop) {
+                return;
+            }
+            // muy atrasado (el PC iba justo): se salta el fotograma para alcanzar al audio
+            if Instant::now().duration_since(due) > Duration::from_millis(50) {
+                continue;
+            }
+            let ty = unsafe { r.reader.GetCurrentMediaType(idx) };
+            let (w, h) = ty.as_ref().ok().and_then(|t| unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()).map(unpack).unwrap_or((w, h));
+            // sin el dato, RGB32 se supone de abajo arriba (lo que dice Media Foundation por defecto)
+            let bottom_up = ty.ok().and_then(|t| unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok()).is_none_or(|s| (s as i32) < 0);
+            if copy_rows(&sample, w, h, &mut px, bottom_up).is_ok() {
+                on_frame(w, h, &px);
+            }
+        }
+    }
+}
+
+fn push_audio(sample: &IMFSample, audio: &Mutex<VecDeque<f32>>) {
+    unsafe {
+        let Ok(buf) = sample.ConvertToContiguousBuffer() else { return };
+        let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+        if buf.Lock(&mut p, None, Some(&mut len)).is_err() {
+            return;
+        }
+        let pcm = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
+        let mut q = audio.lock().unwrap();
+        q.extend(pcm);
+        if q.len() > AUDIO_MAX {
+            let extra = q.len() - AUDIO_MAX;
+            q.drain(..extra);
+        }
+        drop(q);
+        let _ = buf.Unlock();
+    }
+}

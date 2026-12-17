@@ -1,0 +1,68 @@
+{
+  "version": 2,
+  "video": { "fps": 60, "kbps": 6000 },
+  "canvases": [
+    { "id": "horizontal", "width": 1920, "height": 1080, "background": "#000000" },
+    { "id": "vertical", "width": 1080, "height": 1920, "background": "#0F0F14" }
+  ],
+  "active_scene": "jugando",
+  "destinations": [
+    { "id": "twitch", "canvas": "horizontal", "url": "env:TWITCH_URL" },
+    { "id": "tiktok", "canvas": "vertical", "url": "env:TIKTOK_URL", "enabled": false, "delay_seconds": 60, "kbps": 4000, "height": 1280, "fps": 30 },
+    { "id": "grabacion", "canvas": "horizontal", "url": "grabaciones/partida.mkv", "enabled": false },
+    { "id": "replay", "canvas": "horizontal", "url": "grabaciones/jugada.mkv", "replay_seconds": 30 }
+  ],
+  "scenes": [
+    {
+      "id": "jugando",
+      "layers": {
+        "horizontal": [
+          { "source": { "type": "game" } },
+          {
+            "source": { "type": "text", "text": "!discord en el chat", "size": 36, "color": "#FFFFFFCC" },
+            "rect": { "x": 24, "y": 16, "w": 600, "h": 60 }
+          },
+          { "source": { "type": "webcam" }, "rect": { "x": 1536, "y": 820, "w": 360, "h": 202 }, "flip": true }
+        ],
+        "vertical": [
+          { "source": { "type": "color", "color": "#6A1B9A" }, "rect": { "x": 0, "y": 0, "w": 1080, "h": 640 } },
+          {
+            "source": { "type": "text", "text": "EN DIRECTO\nosu!", "size": 110, "bold": true },
+            "rect": { "x": 0, "y": 0, "w": 1080, "h": 640 },
+            "rotation": -6
+          },
+          { "source": { "type": "game" } },
+          {
+            "source": { "type": "webcam" },
+            "rect": { "x": 0, "y": 1290, "w": 1080, "h": 630 },
+            "crop": { "top": 90, "bottom": 90 },
+            "flip": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "pausa",
+      "layers": {
+        "horizontal": [
+          {
+            "source": { "type": "image", "path": "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg" },
+            "opacity": 0.35
+          },
+          { "source": { "type": "text", "text": "Vuelvo enseguida", "size": 120, "bold": true } }
+        ],
+        "vertical": [
+          { "source": { "type": "color", "color": "#1A1030" } },
+          { "source": { "type": "text", "text": "Vuelvo\nenseguida", "size": 120, "bold": true } }
+        ]
+      }
+    }
+  ],
+  "transition_ms": 300,
+  "hotkeys": {
+    "Ctrl+Alt+1": "escena jugando",
+    "Ctrl+Alt+2": "escena pausa",
+    "Ctrl+Alt+M": "silenciar mic",
+    "Ctrl+Alt+R": "guardar"
+  }
+}

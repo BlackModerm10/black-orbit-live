@@ -1,0 +1,17 @@
+[package]
+name = "web"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+capture = { path = "../capture" }
+log = "0.4.35"
+webview2-com = "0.39.1"
+# webview2-com va con windows 0.62; el resto del proyecto con la 0.101: los objetos pasan entre ambas por puntero
+w62 = { package = "windows", version = "0.62.2", features = ["Win32_Foundation"] }
+windows = { version = "0.101.0", features = ["Foundation", "Foundation_Numerics", "Graphics", "Graphics_Capture", "UI_Composition", "System", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+encode = { path = "../encode" }
+render = { path = "../render" }

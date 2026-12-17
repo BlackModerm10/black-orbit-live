@@ -1,0 +1,17 @@
+/target
+# instaladores generados por scripts/empaquetar.ps1
+/dist
+*.bmp
+*.h264
+# herramientas de desarrollo descargadas (MediaMTX)
+/tools
+# claves de emisión y credenciales: nunca al repositorio
+.env*
+secrets/
+blackorbit.json
+multistream.json
+/logs
+diagnostico-*.txt
+# grabaciones del usuario
+/grabaciones
+/ventana.ron
