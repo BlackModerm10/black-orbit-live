@@ -1095,9 +1095,9 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: mpsc::Rece
                 keep
             });
             for k in want {
-                if !captures.contains_key(&k) {
-                    let spec = if k == "juego" { game_spec.clone().unwrap_or_else(|| "ventana osu!.exe".into()) } else { k.clone() };
-                    captures.insert(k, Capture::start(&device, spec, FPS));
+                if let std::collections::hash_map::Entry::Vacant(e) = captures.entry(k) {
+                    let spec = if e.key() == "juego" { game_spec.clone().unwrap_or_else(|| "ventana osu!.exe".into()) } else { e.key().clone() };
+                    e.insert(Capture::start(&device, spec, FPS));
                 }
             }
             let keys = wanted_keys(&cfg);
@@ -1602,7 +1602,7 @@ fn scenes_action(cfg: &msa_core::Config, line: &str) -> Result<Action, String> {
                 // posición, filtros ni nombre (como Propiedades en OBS)
                 "capa-cambiar" => {
                     let i = n()?;
-                    let (kind, arg) = rest.get(1).map(|r| r.trim()).and_then(|r| Some(r.split_once(' ').map_or((r, ""), |(k, v)| (k, v.trim())))).ok_or(USE)?;
+                    let (kind, arg) = rest.get(1).map(|r| r.trim()).map(|r| r.split_once(' ').map_or((r, ""), |(k, v)| (k, v.trim()))).ok_or(USE)?;
                     let mut source = source_of(kind, arg)?;
                     match (&layers[i].source, &mut source) {
                         // la página guarda su tamaño si no se da otro
@@ -2767,11 +2767,14 @@ fn hide_own_console() {
     }
 }
 
+/// Atajos registrados: (combinación, comando).
+type Hotkeys = Arc<Mutex<Vec<(String, String)>>>;
+
 /// Lee la consola en otro hilo para no bloquear el reloj de 60 FPS.
 /// Registra los atajos globales en su propio hilo y los convierte en comandos (ATA-01).
 /// RegisterHotKey es la API normal de Windows para atajos globales: nada se inyecta en el juego.
 /// Devuelve el id del hilo (para avisarle con WM_APP) y la lista que registra al recibir el aviso.
-fn spawn_hotkeys(tx: mpsc::Sender<String>, keys: Vec<(String, String)>) -> (u32, Arc<Mutex<Vec<(String, String)>>>) {
+fn spawn_hotkeys(tx: mpsc::Sender<String>, keys: Vec<(String, String)>) -> (u32, Hotkeys) {
     use windows::Win32::{
         System::Threading::GetCurrentThreadId,
         UI::{
@@ -2870,13 +2873,14 @@ enum Route {
 
 /// La salida de un destino: su lienzo, su codificador (compartido con otro destino igual), su mezcla de audio y
 /// su emisión o grabación. Al arrancar y al añadir uno con la app abierta.
+#[allow(clippy::too_many_arguments)]
 fn build_dest(device: &ID3D11Device, cfg: &Config, lanes: &mut Vec<Lane>, outputs: &mut Vec<Route>, ids: &[String], kbps: u32, max_fps: u32, dest: &msa_core::Destination) -> Result<Dest, Box<dyn std::error::Error>> {
     let msa_core::Destination { id, canvas, url, replay_seconds, delay_seconds, kbps: d_kbps, height, fps, .. } = dest;
     let lane = match lanes.iter().position(|l| &l.label == canvas) {
         Some(i) => i,
         None => {
             let c = cfg.canvases.iter().find(|c| &c.id == canvas).ok_or(format!("el destino {id} usa el lienzo «{canvas}», que no existe"))?;
-            lanes.push(Lane::new(&device, c, &cfg.scenes)?);
+            lanes.push(Lane::new(device, c, &cfg.scenes)?);
             lanes.len() - 1
         }
     };
@@ -2888,7 +2892,7 @@ fn build_dest(device: &ID3D11Device, cfg: &Config, lanes: &mut Vec<Lane>, output
     let enc = match l.encs.iter().position(|e| (e.size, e.fps, e.kbps) == want) {
         Some(i) => i,
         None => {
-            l.encs.push(Enc::new(&device, want.0, want.1, want.2)?);
+            l.encs.push(Enc::new(device, want.0, want.1, want.2)?);
             l.encs.len() - 1
         }
     };
@@ -2911,6 +2915,7 @@ fn build_dest(device: &ID3D11Device, cfg: &Config, lanes: &mut Vec<Lane>, output
 
 /// Pone los destinos al día con la configuración sin reabrir la app: crea los nuevos (Destinos › Conectar),
 /// quita los borrados y rehace los parados cuyo perfil o lienzo cambió. Uno que emite sigue como está.
+#[allow(clippy::too_many_arguments)]
 fn sync_dests(device: &ID3D11Device, cfg: &Config, lanes: &mut Vec<Lane>, outputs: &mut Vec<Route>, ids: &[String], kbps: u32, max_fps: u32, dests: &mut Vec<Dest>) {
     // shortcut: las salidas del mezclador de un destino quitado o rehecho se quedan (se mezclan sin usarse, ~1 % de un núcleo cada una); compactarlas si se acumulan muchas
     dests.retain_mut(|d| {
@@ -2994,6 +2999,36 @@ fn env_value(text: &str, name: &str) -> Option<String> {
                 .map(|(_, v)| v.trim().to_owned())
         })
         .filter(|v| !v.is_empty())
+}
+
+
+/// La clave de emisión nunca se muestra entera (SEG-02).
+fn mask_key(url: &str) -> String {
+    match url.rsplit_once('/') {
+        Some((base, key)) if key.len() > 4 => format!("{base}/{}…", &key[..4]),
+        Some((base, _)) => format!("{base}/…"),
+        None => url.into(),
+    }
+}
+
+fn process_cpu_100ns() -> u64 {
+    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    let _ = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    ft(k) + ft(u)
+}
+
+fn memory_mb() -> (f64, f64) {
+    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+    let _ = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    let mb = |b: usize| b as f64 / 1024.0 / 1024.0;
+    (mb(pmc.WorkingSetSize), mb(pmc.PagefileUsage))
 }
 
 #[cfg(test)]
@@ -3272,33 +3307,4 @@ mod tests {
         assert!(parse_command("mute").is_err());
         assert!(parse_command("saltar").is_err());
     }
-}
-
-/// La clave de emisión nunca se muestra entera (SEG-02).
-fn mask_key(url: &str) -> String {
-    match url.rsplit_once('/') {
-        Some((base, key)) if key.len() > 4 => format!("{base}/{}…", &key[..4]),
-        Some((base, _)) => format!("{base}/…"),
-        None => url.into(),
-    }
-}
-
-fn process_cpu_100ns() -> u64 {
-    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-    let (mut c, mut e, mut k, mut u) = Default::default();
-    let _ = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
-    ft(k) + ft(u)
-}
-
-fn memory_mb() -> (f64, f64) {
-    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-    let _ = unsafe {
-        K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut pmc,
-            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        )
-    };
-    let mb = |b: usize| b as f64 / 1024.0 / 1024.0;
-    (mb(pmc.WorkingSetSize), mb(pmc.PagefileUsage))
 }

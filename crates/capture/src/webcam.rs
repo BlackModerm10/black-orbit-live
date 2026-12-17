@@ -220,7 +220,7 @@ pub(crate) fn copy_rows(sample: &IMFSample, w: u32, h: u32, px: &mut Vec<u8>, bo
             buf.Unlock()?;
         }
     }
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         p[3] = 255; // RGB32 trae basura en el byte de alfa
     }
     Ok(())
@@ -255,7 +255,7 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel();
         let cam = match Webcam::start(None, None, move |w, h, px| {
-            let _ = tx.send((w, h, px.len(), px.chunks_exact(4).filter(|p| p[..3] != [0, 0, 0]).count()));
+            let _ = tx.send((w, h, px.len(), px.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0, 0, 0]).count()));
         }) {
             Ok(c) => c,
             Err(e) => {

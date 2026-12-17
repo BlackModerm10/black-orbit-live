@@ -78,7 +78,7 @@ impl Chain {
                 Stage::Comp(c) => c.process(buf),
                 Stage::Limiter { threshold, release, env } => {
                     // ataque instantáneo: la envolvente nunca está por debajo del pico, así |salida| ≤ umbral
-                    for f in buf.chunks_exact_mut(CHANNELS) {
+                    for f in buf.as_chunks_mut::<CHANNELS>().0 {
                         let peak = f[0].abs().max(f[1].abs());
                         *env = peak.max(*env * *release);
                         if *env > *threshold {
@@ -107,7 +107,7 @@ struct Gate {
 impl Gate {
     fn process(&mut self, buf: &mut [f32]) {
         let fast = coeff(5.0);
-        for f in buf.chunks_exact_mut(CHANNELS) {
+        for f in buf.as_chunks_mut::<CHANNELS>().0 {
             let peak = f[0].abs().max(f[1].abs());
             self.env = peak.max(self.env * fast);
             let target = if self.env >= self.open {
@@ -137,7 +137,7 @@ struct Comp {
 
 impl Comp {
     fn process(&mut self, buf: &mut [f32]) {
-        for f in buf.chunks_exact_mut(CHANNELS) {
+        for f in buf.as_chunks_mut::<CHANNELS>().0 {
             let level = lin_to_db(f[0].abs().max(f[1].abs()));
             let k = if level > self.env_db { self.attack } else { self.release };
             self.env_db = level + (self.env_db - level) * k;
@@ -169,7 +169,7 @@ impl Denoise {
     }
 
     fn process(&mut self, buf: &mut [f32]) {
-        for f in buf.chunks_exact_mut(CHANNELS) {
+        for f in buf.as_chunks_mut::<CHANNELS>().0 {
             for (c, v) in f.iter_mut().enumerate() {
                 // RNNoise trabaja en la escala de 16 bits
                 self.input[c].push(*v * 32768.0);

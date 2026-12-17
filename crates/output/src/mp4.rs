@@ -101,7 +101,8 @@ impl<W: Write> Mp4Writer<W> {
         }
         self.seq += 1;
         // cada traf: (id, tiempo base, [(tamaño, duración, flags)], datos); flags None = audio (sin flags por muestra)
-        let mut trafs: Vec<(u32, u64, Vec<(u32, u32, Option<u32>)>, Vec<u8>)> = Vec::new();
+        type Traf = (u32, u64, Vec<(u32, u32, Option<u32>)>, Vec<u8>);
+        let mut trafs: Vec<Traf> = Vec::new();
         let video = std::mem::take(&mut self.video);
         let mut samples = Vec::new();
         let mut data = Vec::new();

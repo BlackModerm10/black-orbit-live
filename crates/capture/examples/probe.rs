@@ -76,7 +76,7 @@ fn main() -> Result<()> {
             match snapshot(&gpu, tex) {
                 Ok((w, h, px)) => {
                     s.size = (w, h);
-                    s.brightness = px.chunks_exact(4).map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) as f64 / 3.0).sum::<f64>()
+                    s.brightness = px.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) as f64 / 3.0).sum::<f64>()
                         / (px.len() / 4).max(1) as f64;
                     if let Err(e) = write_bmp("capture-probe.bmp", w, h, &px) {
                         s.snapshot_err = Some(e.to_string());

@@ -23,10 +23,19 @@ pub struct ChatLine {
     pub action: bool,
 }
 
+/// Imagen de un lienzo: nombre, tamaño, píxeles BGRA y contador de versión.
+pub type Preview = (String, (u32, u32), Vec<u8>, u64);
+/// Webcam elegida: nombre, tamaño, FPS, formatos (ancho, alto, FPS) y cámaras disponibles.
+pub type Camera = (String, (u32, u32), f32, Vec<(u32, u32, u32)>, Vec<String>);
+/// Valores de Propiedades que se están editando.
+type Props = (usize, usize, [i32; 4], [u32; 4], f32, Instant, f32, [f32; 4], [f32; 3], [f32; 2]);
+/// Listas de los selectores (ventanas, apps) y cuándo se pidieron.
+type Pickers = Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>)>>;
+
 #[derive(Default, Clone)]
 pub struct Shared {
     /// Por lienzo: nombre, tamaño, píxeles BGRA y un contador que cambia con cada imagen nueva.
-    pub previews: Vec<(String, (u32, u32), Vec<u8>, u64)>,
+    pub previews: Vec<Preview>,
     pub scenes: Vec<String>,
     pub scene: String,
     /// Colecciones de escenas: la primera es la que está en uso.
@@ -59,7 +68,7 @@ pub struct Shared {
     /// Modo estudio: la ventana pide la escena en preparación (None = apagado)…
     pub studio: Option<String>,
     /// …y el motor devuelve su vista previa por lienzo (como `previews`).
-    pub studio_previews: Vec<(String, (u32, u32), Vec<u8>, u64)>,
+    pub studio_previews: Vec<Preview>,
     /// Chat unificado: los últimos mensajes de todos los chats, un contador que sube con cada uno,
     /// los chats de la config (plataforma, canal) y el estado de cada lector («twitch/canal» → texto).
     pub chat: std::collections::VecDeque<ChatLine>,
@@ -80,7 +89,7 @@ pub struct Shared {
     /// Lado largo en píxeles reales con que se ve cada vista previa (la ventana lo pide; 0 = sin decir).
     pub preview_want: Vec<u32>,
     /// Cámara abierta: nombre, tamaño, FPS, modos que tiene (ancho, alto, FPS) y cámaras conectadas.
-    pub camera: Option<(String, (u32, u32), f32, Vec<(u32, u32, u32)>, Vec<String>)>,
+    pub camera: Option<Camera>,
 }
 
 /// Números de la barra de estado.
@@ -294,7 +303,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, color: Color32, tip: &str) -> egui
         Icon::Up | Icon::Down => {
             let s = if matches!(icon, Icon::Up) { 1.0 } else { -1.0 };
             p.line_segment([c + egui::vec2(0.0, 5.0 * s), c + egui::vec2(0.0, -5.0 * s)], st);
-            p.add(egui::Shape::line(vec![c + egui::vec2(-4.0, -1.0 * s), c + egui::vec2(0.0, -5.0 * s), c + egui::vec2(4.0, -1.0 * s)], st));
+            p.add(egui::Shape::line(vec![c + egui::vec2(-4.0, -s), c + egui::vec2(0.0, -5.0 * s), c + egui::vec2(4.0, -s)], st));
         }
         Icon::Gear => {
             p.circle_stroke(c, 2.2, st);
@@ -1006,7 +1015,7 @@ pub struct Edit {
     /// Lo último soltado (lienzo, capa, rectángulo, rotación): se muestra hasta que el motor lo refleje.
     pending: Option<(usize, usize, [i32; 4], f32, Instant)>,
     /// Valores del panel Capa mientras se editan: (lienzo, capa, rect, recorte, rotación, último cambio).
-    props: Option<(usize, usize, [i32; 4], [u32; 4], f32, Instant, f32, [f32; 4], [f32; 3], [f32; 2])>,
+    props: Option<Props>,
     /// Lo que se escribe en el panel Escenas: nombre de escena, texto y color de una capa nueva.
     name: String,
     text: String,
@@ -1040,7 +1049,7 @@ pub struct Edit {
     fps_custom: u32,
     /// Pantallas y ventanas para los menús de captura y cuándo se leyeron. Se leen en otro hilo: recorrer las
     /// ventanas tarda y aquí se tiene el estado compartido con el motor, que no puede esperar.
-    pickers: Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>)>>,
+    pickers: Pickers,
     /// Lienzo cuyas fuentes se ven en el panel Fuentes.
     src_lane: usize,
     /// Ventana de propiedades abierta, y desde cuándo se espera una fuente recién añadida.
@@ -1380,23 +1389,23 @@ impl Edit {
         } else if resp.clicked() {
             self.sel = resp.interact_pointer_pos().and_then(|p| top_at(self, p)).map(|li| (lane, li));
         }
-        if let Some(d) = self.drag.as_mut().filter(|d| d.lane == lane) {
-            if resp.dragged() {
-                d.acc += resp.drag_delta() / k;
-                if d.mode == Mode::Rotate
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    let v = p - to_screen(d.start).center();
-                    let mut deg = v.x.atan2(-v.y).to_degrees();
-                    // con el tirador debajo de la capa, apuntar hacia abajo es 0°
-                    if to_screen(d.start).top() - ROT_HANDLE - HANDLE < area.top() {
-                        deg = (deg + 360.0) % 360.0 - 180.0;
-                    }
-                    if shift {
-                        deg = (deg / 15.0).round() * 15.0;
-                    }
-                    d.rot = (deg * 10.0).round() / 10.0;
+        if let Some(d) = self.drag.as_mut().filter(|d| d.lane == lane)
+            && resp.dragged()
+        {
+            d.acc += resp.drag_delta() / k;
+            if d.mode == Mode::Rotate
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                let v = p - to_screen(d.start).center();
+                let mut deg = v.x.atan2(-v.y).to_degrees();
+                // con el tirador debajo de la capa, apuntar hacia abajo es 0°
+                if to_screen(d.start).top() - ROT_HANDLE - HANDLE < area.top() {
+                    deg = (deg + 360.0) % 360.0 - 180.0;
                 }
+                if shift {
+                    deg = (deg / 15.0).round() * 15.0;
+                }
+                d.rot = (deg * 10.0).round() / 10.0;
             }
         }
         if resp.drag_stopped()
@@ -2433,7 +2442,7 @@ impl Viewer<'_> {
         });
         let live = s.dests.iter().any(|d| d.3 && d.2);
         egui::ScrollArea::vertical().id_salt("destinos").auto_shrink([false; 2]).show(ui, |ui| {
-            for (id, line, on, _, ..) in s.dests.iter().filter(|d| d.3) {
+            for (id, line, on, ..) in s.dests.iter().filter(|d| d.3) {
                 let keyless = s.keyless.contains(id);
                 let enabled = !e.off_dests.contains(id) && !keyless;
                 let state = line.split_once(": ").map_or(line.as_str(), |(_, st)| st);
@@ -3797,7 +3806,10 @@ fn shortcuts(ctx: &egui::Context, s: &Shared, e: &mut Edit, cmds: &mut Vec<Strin
     } else if undo {
         cmds.push("deshacer".into());
     }
-    let sel = e.sel.and_then(|(l, li)| Some((l, li, s.previews.get(l)?.0.clone())).filter(|_| s.canvases.get(l).is_some_and(|c| li < c.1.len())));
+    let sel = e.sel.and_then(|(l, li)| {
+        let name = s.previews.get(l)?.0.clone();
+        s.canvases.get(l).is_some_and(|c| li < c.1.len()).then_some((l, li, name))
+    });
     if copy && let Some((_, li, canvas)) = &sel {
         e.clip = Some((s.edit_scene.clone(), canvas.clone(), *li));
         // si el portapapeles no tiene texto, Windows no avisa del Ctrl+V: se deja una nota
@@ -3844,7 +3856,7 @@ impl eframe::App for App {
             }
             s.studio = self.edit.studio.then(|| self.edit.preview_scene.clone());
             let (textures, studio_textures) = (&self.textures, &self.studio_textures);
-            let fresh_of = |list: &mut Vec<(String, (u32, u32), Vec<u8>, u64)>, have: &[(TextureHandle, u64)], studio: bool| -> Vec<_> {
+            let fresh_of = |list: &mut Vec<Preview>, have: &[(TextureHandle, u64)], studio: bool| -> Vec<_> {
                 list.iter_mut()
                     .enumerate()
                     .filter(|(i, p)| !p.2.is_empty() && have.get(*i).is_none_or(|t| t.1 != p.3))
@@ -3864,7 +3876,7 @@ impl eframe::App for App {
             if bgra.len() != size.0 as usize * size.1 as usize * 4 {
                 continue;
             }
-            let img = ColorImage::new([size.0 as usize, size.1 as usize], bgra.chunks_exact(4).map(|p| Color32::from_rgb(p[2], p[1], p[0])).collect());
+            let img = ColorImage::new([size.0 as usize, size.1 as usize], bgra.as_chunks::<4>().0.iter().map(|p| Color32::from_rgb(p[2], p[1], p[0])).collect());
             // se reutiliza la textura: crear una nueva cada fotograma sobra
             let list = if studio { &mut self.studio_textures } else { &mut self.textures };
             if let Some(t) = list.get_mut(i) {
@@ -3985,6 +3997,28 @@ impl eframe::App for App {
     }
 }
 
+
+/// El cuadro de Windows para elegir un archivo (`filter`: pares nombre\0patrones\0, acabado en \0\0). Bloquea la ventana mientras está abierto, como en cualquier programa;
+/// el motor sigue emitiendo en su hilo.
+fn pick_file(filter: &str) -> Option<String> {
+    use windows::{
+        Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW},
+        core::{PCWSTR, PWSTR},
+    };
+    let mut file = [0u16; 1024];
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        // sin NOCHANGEDIR cambiaría la carpeta de trabajo y blackorbit.json se guardaría en otro sitio
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe { GetOpenFileNameW(&mut ofn) }.as_bool().then(|| String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4067,25 +4101,4 @@ mod tests {
         // estirando el lado de arriba, el borde derecho cerca de 1920 no se pega
         assert_eq!(snap([1715, 3, 200, 100], Some(T), &xs, &ys, 8.0), ([1715, 0, 200, 103], None, Some(0.0)));
     }
-}
-
-/// El cuadro de Windows para elegir un archivo (`filter`: pares nombre\0patrones\0, acabado en \0\0). Bloquea la ventana mientras está abierto, como en cualquier programa;
-/// el motor sigue emitiendo en su hilo.
-fn pick_file(filter: &str) -> Option<String> {
-    use windows::{
-        Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW},
-        core::{PCWSTR, PWSTR},
-    };
-    let mut file = [0u16; 1024];
-    let filter: Vec<u16> = filter.encode_utf16().collect();
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(file.as_mut_ptr()),
-        nMaxFile: file.len() as u32,
-        // sin NOCHANGEDIR cambiaría la carpeta de trabajo y blackorbit.json se guardaría en otro sitio
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    unsafe { GetOpenFileNameW(&mut ofn) }.as_bool().then(|| String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]))
 }

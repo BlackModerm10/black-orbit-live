@@ -107,8 +107,8 @@ mod tests {
         let t = render_text(&device, "Hola osu!", "Segoe UI", 48.0, [1.0, 1.0, 1.0, 1.0], true).unwrap();
         assert!(t.size.0 > 150 && t.size.1 > 48, "tamaño del texto: {:?}", t.size);
         let px = t.read_bgra().unwrap();
-        assert!(px.chunks_exact(4).any(|p| p == [255, 255, 255, 255]), "hay píxeles blancos opacos");
-        assert!(px.chunks_exact(4).any(|p| p[3] == 0), "y fondo transparente");
+        assert!(px.as_chunks::<4>().0.contains(&[255, 255, 255, 255]), "hay píxeles blancos opacos");
+        assert!(px.as_chunks::<4>().0.iter().any(|p| p[3] == 0), "y fondo transparente");
 
         // una imagen de 2x1 escrita como BMP y leída con WIC
         let path = std::env::temp_dir().join(format!("msa-img-{}.bmp", std::process::id()));

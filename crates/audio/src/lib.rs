@@ -525,7 +525,7 @@ fn mix(parts: &[Vec<f32>], chans: &[Channel], peaks: &mut [f32], levels: &mut [f
     for (i, (part, ch)) in parts.iter().zip(chans).enumerate() {
         let (gl, gr) = (ch.gain * (1.0 - ch.balance).min(1.0), ch.gain * (1.0 + ch.balance).min(1.0));
         let mut level = levels[i] * decay;
-        for (m, f) in mix.chunks_exact_mut(2).zip(part.chunks_exact(2)) {
+        for (m, f) in mix.as_chunks_mut::<2>().0.iter_mut().zip(part.as_chunks::<2>().0) {
             peaks[i] = peaks[i].max(f[0].abs()).max(f[1].abs());
             let (l, r) = if ch.mono { ((f[0] + f[1]) / 2.0, (f[0] + f[1]) / 2.0) } else { (f[0], f[1]) };
             let (l, r) = (l * gl, r * gr);
