@@ -23,6 +23,7 @@
 - Presentación de imágenes, listas de reproducción, varias cámaras o capturadoras a la vez, captura de una región.
 - Filtros de vídeo: color key, luma key, nitidez, desenfoque, pixelado, desplazamiento, LUT, máscara, modos de fusión, «Rellenar»; copiar y pegar filtros y transformación.
 - Transiciones stinger, luma y de movimiento; por escena y por lienzo; `transicion-ya`; animaciones con `animar`.
+- Recortar arrastrando un tirador con Alt, como en OBS.
 - Resolución de los lienzos en Ajustes y áreas seguras de TikTok/Shorts en la vista previa.
 - «Aplicar ahora» reinicia el motor sin cerrar la ventana (se pierde el historial de deshacer).
 
@@ -54,6 +55,11 @@
 - Las grabaciones ya no comparten codificador con una emisión: el bitrate adaptativo no les baja la calidad.
 - Los cambios de bitrate por la red o el límite de subida quedan en el registro.
 - Sin el aviso «no acepta 0 B-frames» en NVIDIA, que ya va sin B-frames.
+
+### Fluidez y consumo
+- La ventana se dibuja justo cuando llega cada imagen de la vista previa (antes, con su propio reloj desfasado: tirones).
+- Medidores de audio a 30 Hz en vez de 10.
+- Emitiendo, la ventana ya no se redibuja a la frecuencia del monitor: 26 % → 10 % de un núcleo con la app abierta.
 
 ### Código
 - `main.rs` y `ui.rs` repartidos en módulos: `commands`, `compose`, `outputs` y `ui/{canvas,panels,settings}`.

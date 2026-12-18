@@ -77,9 +77,6 @@ static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Ventana abierta sin captura en la línea de comandos.
 const NO_TARGET: &str = "-";
-/// Fotogramas por segundo de la vista previa en la ventana (copiar a la CPU cuesta: no a los FPS del motor);
-/// el perfil «Máximo rendimiento del juego» y la sobrecarga la bajan a 10.
-pub const PREVIEW_FPS: u32 = 30;
 const AUDIO_KBPS: u32 = 160;
 /// Texturas en vuelo: el codificador lee cada una de forma asíncrona varios fotogramas después.
 const RING: usize = 8;
@@ -588,7 +585,7 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
             }
             let (index, mut layers): (Vec<usize>, Vec<Layer>) = scene_layers(&comp, &lane.scenes, &shown_scene, &frames).into_iter().unzip();
             animate(&mut layers, &index, &anims, &lane.scenes, &shown_scene, &lane.label, n);
-            lane.drawn = index.iter().copied().zip(layers.iter().map(|l| l.dest)).collect();
+            lane.drawn = index.iter().copied().zip(&layers).map(|(i, l)| (i, l.dest, l.crop)).collect();
             match fading {
                 None => comp.draw(&lane.canvas, lane.background, &layers)?,
                 Some((old, t, tr)) if tr.kind == TransitionKind::Move => {
@@ -651,7 +648,7 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                 }
                 let (index, mut layers): (Vec<usize>, Vec<Layer>) = scene_layers(&comp, &lane.scenes, sc, &frames).into_iter().unzip();
                 animate(&mut layers, &index, &anims, &lane.scenes, sc, &lane.label, n);
-                lane.studio_drawn = index.into_iter().zip(layers.iter().map(|l| l.dest)).collect();
+                lane.studio_drawn = index.into_iter().zip(&layers).map(|(i, l)| (i, l.dest, l.crop)).collect();
                 comp.draw(lane.studio.as_ref().unwrap(), lane.background, &layers)?;
             }
             // una composición más por tick de vista previa, y solo con el Multiview abierto
@@ -1858,7 +1855,18 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                 }
             }
             sh.thumbs.retain(|t| cfg.scenes.iter().any(|s| s.id == t.0));
+            // los medidores al ritmo de la vista previa (el resto del estado va a 10 Hz y se veían a saltos)
+            for (row, level) in sh.audio.iter_mut().zip(&mixer.levels) {
+                row.level = *level;
+            }
+            sh.master = mixer.master_level;
+            // la ventana se dibuja cuando hay imagen nueva: con su propio temporizador iba desfasada y daba tirones
+            let wake = show_preview.then(|| sh.repaint.clone()).flatten();
             drop(sh);
+            // con retraso (aunque sea 1 ms) egui repinta una vez; sin él, dos seguidas
+            if let Some(ctx) = wake {
+                ctx.request_repaint_after(Duration::from_millis(1));
+            }
         }
         if let Some(ui) = &ui
             && n % (FPS / 10).max(1) == 0
@@ -1892,7 +1900,10 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                         .map(|(i, c)| {
                             // lo que de verdad ocupa (encajada, una cámara 4:3 no llena su recuadro 16:9); si aún no se
                             // dibujó, el recuadro guardado
-                            let r = drawn.iter().find(|d| d.0 == i).map(|(_, d)| msa_core::Rect { x: d.left, y: d.top, w: d.right - d.left, h: d.bottom - d.top });
+                            let seen = drawn.iter().find(|d| d.0 == i);
+                            let r = seen.map(|(_, d, _)| msa_core::Rect { x: d.left, y: d.top, w: d.right - d.left, h: d.bottom - d.top });
+                            // píxeles de la fuente por píxel del lienzo, para recortar arrastrando (Alt)
+                            let scale = seen.map_or([0.0; 2], |(_, d, c)| [(c.right - c.left) as f32 / (d.right - d.left).max(1) as f32, (c.bottom - c.top) as f32 / (d.bottom - d.top).max(1) as f32]);
                             let r = r.or(c.rect).unwrap_or(msa_core::Rect { x: 0, y: 0, w: l.canvas.size.0 as i32, h: l.canvas.size.1 as i32 });
                             let cr = c.crop.unwrap_or_default();
                             ui::LayerBox {
@@ -1901,6 +1912,7 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                                 source: c.source.clone(),
                                 rect: [r.x, r.y, r.w, r.h],
                                 crop: [cr.left, cr.top, cr.right, cr.bottom],
+                                scale,
                                 rotation: c.rotation,
                                 locked: c.locked,
                                 hidden: c.hidden,

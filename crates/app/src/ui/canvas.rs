@@ -9,6 +9,8 @@ pub(super) enum Mode {
     /// Tirador de una esquina o un lado: qué bordes se mueven (`L`, `T`, `R`, `B`).
     Resize(u8),
     Rotate,
+    /// Alt + tirador: recortar por esos bordes en vez de estirar (como en OBS).
+    Crop(u8),
 }
 
 pub(super) struct Drag {
@@ -340,6 +342,21 @@ pub(super) fn dragged(start: [i32; 4], sides: Option<u8>, d: egui::Vec2, keep_as
     [nx.round() as i32, ny.round() as i32, nw.round() as i32, nh.round() as i32]
 }
 
+/// Recorte arrastrando: los bordes que entran en `new` respecto a `start` recortan la fuente lo mismo (en sus
+/// píxeles, con `scale`); al salir se deshace el recorte, hasta quitarlo del todo. Devuelve el recuadro y el recorte.
+pub(super) fn alt_crop(start: [i32; 4], new: [i32; 4], crop: [u32; 4], scale: [f32; 2]) -> ([i32; 4], [u32; 4]) {
+    // lo que entra cada borde, en px del lienzo: izq., arriba, der., abajo
+    let inward = [new[0] - start[0], new[1] - start[1], start[0] + start[2] - new[0] - new[2], start[1] + start[3] - new[1] - new[3]];
+    let (mut d, mut c) = ([0i32; 4], crop);
+    for i in 0..4 {
+        let k = scale[i % 2].max(1e-3);
+        // no más fuera que el recorte que hay (sin recorte no se puede ampliar la imagen)
+        d[i] = inward[i].max(-((crop[i] as f32 / k).floor() as i32));
+        c[i] = (crop[i] as f32 + d[i] as f32 * k).round().max(0.0) as u32;
+    }
+    ([start[0] + d[0], start[1] + d[1], start[2] - d[0] - d[2], start[3] - d[1] - d[3]], c)
+}
+
 /// Guías magnéticas: pega los bordes y el centro (al mover) o el borde que se estira (desde una esquina) a la
 /// línea más cercana de `xs`/`ys` si está a `thr` px o menos. Devuelve también las líneas usadas, para dibujarlas.
 pub(super) fn snap(r: [i32; 4], sides: Option<u8>, xs: &[f32], ys: &[f32], thr: f32) -> ([i32; 4], Option<f32>, Option<f32>) {
@@ -411,6 +428,7 @@ impl Edit {
             match (&me.drag, &me.pending) {
                 (Some(d), _) if d.lane == lane && d.layer == li => match d.mode {
                     Mode::Rotate => (d.start, d.rot, None, None),
+                    Mode::Crop(c) => (alt_crop(d.start, dragged(d.start, Some(c), d.acc, false), boxes[li].crop, boxes[li].scale).0, d.rot, None, None),
                     Mode::Move | Mode::Resize(_) => {
                         let corner = if let Mode::Resize(c) = d.mode { Some(c) } else { None };
                         // como en OBS: desde una esquina mantiene la proporción (Shift la estira libre); desde un lado, estira
@@ -454,6 +472,11 @@ impl Edit {
                 self.sel = Some((lane, li));
                 if !boxes[li].locked {
                     let (start, rot, ..) = live(self, li);
+                    let alt = ui.input(|i| i.modifiers.alt);
+                    let mode = match mode {
+                        Mode::Resize(h) if alt && rot == 0.0 && boxes[li].scale[0] > 0.0 => Mode::Crop(h),
+                        m => m,
+                    };
                     self.drag = Some(Drag { lane, layer: li, mode, start, acc: egui::Vec2::ZERO, rot });
                 }
             }
@@ -487,6 +510,12 @@ impl Edit {
                 if rot != boxes[d.layer].rotation {
                     cmds.push(format!("rotar {scene} {canvas} {} {rot}", d.layer));
                 }
+            } else if let Mode::Crop(h) = d.mode
+                && r != d.start
+            {
+                let c = alt_crop(d.start, dragged(d.start, Some(h), d.acc, false), boxes[d.layer].crop, boxes[d.layer].scale).1;
+                cmds.push(format!("recorte {scene} {canvas} {} {} {} {} {}", d.layer, c[0], c[1], c[2], c[3]));
+                cmds.push(format!("capa {scene} {canvas} {} {} {} {} {}", d.layer, r[0], r[1], r[2], r[3]));
             } else if r != d.start {
                 cmds.push(format!("capa {scene} {canvas} {} {} {} {} {}", d.layer, r[0], r[1], r[2], r[3]));
             }
@@ -515,7 +544,7 @@ impl Edit {
         // cursor según lo que hay bajo el ratón: tirador, girar o mover
         if let Some(p) = resp.hover_pos().or(resp.interact_pointer_pos()) {
             let icon = match self.drag.as_ref().filter(|d| d.lane == lane).map(|d| d.mode) {
-                Some(Mode::Resize(h)) => Some(resize_cursor(h)),
+                Some(Mode::Resize(h) | Mode::Crop(h)) => Some(resize_cursor(h)),
                 Some(Mode::Rotate) => Some(egui::CursorIcon::Grabbing),
                 Some(Mode::Move) => Some(egui::CursorIcon::Move),
                 None => sel_here.filter(|li| !boxes[*li].locked).and_then(|li| {
@@ -1308,7 +1337,7 @@ impl Edit {
             }
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("Arrastra para mover; esquinas para escalar (Shift: proporción); círculo para girar (Shift: de 15 en 15°); flechas: 1 px (Shift: 10); Ctrl: sin guías.").small().weak());
+        ui.label(RichText::new("Arrastra para mover; esquinas para escalar (Shift: proporción; Alt: recortar); círculo para girar (Shift: de 15 en 15°); flechas: 1 px (Shift: 10); Ctrl: sin guías.").small().weak());
     }
 }
 

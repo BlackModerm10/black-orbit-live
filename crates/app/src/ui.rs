@@ -50,6 +50,9 @@ type Pickers = Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>, V
 
 #[derive(Default, Clone)]
 pub struct Shared {
+    /// Para que el motor despierte a la ventana justo cuando hay una imagen o unos niveles nuevos (sin esperar
+    /// a un temporizador que va desfasado con el motor y da tirones).
+    pub repaint: Option<egui::Context>,
     /// Por lienzo: nombre, tamaño, píxeles BGRA y un contador que cambia con cada imagen nueva.
     pub previews: Vec<Preview>,
     pub scenes: Vec<String>,
@@ -468,7 +471,8 @@ fn planet(p: &egui::Painter, c: egui::Pos2, s: f32, live: bool) {
         let t = (p.ctx().input(|i| i.time) as f32 * 1.2) % std::f32::consts::TAU;
         let (x, y) = (52.0 * t.cos(), 15.0 * t.sin());
         p.circle_filled(c + egui::vec2(x * cos - y * sin, x * sin + y * cos) * s, 9.0 * s, nebula::LIVE);
-        p.ctx().request_repaint();
+        // 30 fps para la luna: sin límite, toda la ventana iba a la frecuencia del monitor mientras se emite
+        p.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
 }
 
@@ -558,6 +562,8 @@ pub struct LayerBox {
     pub rect: [i32; 4],
     /// Recorte izq., arriba, der., abajo en píxeles de la fuente.
     pub crop: [u32; 4],
+    /// Píxeles de la fuente por píxel del lienzo en horizontal y vertical (0: aún no se dibujó).
+    pub scale: [f32; 2],
     pub rotation: f32,
     pub locked: bool,
     pub hidden: bool,
@@ -821,6 +827,7 @@ impl App {
         // el violeta de serie de antes pasa al lila de Black Orbit; un acento elegido a mano se respeta
         edit.accent = cc.storage.and_then(|st| eframe::get_value(st, ACCENT_KEY)).filter(|c| *c != [0x7c, 0x6c, 0xf2]).unwrap_or(nebula::THEMES[edit.theme.min(3)].accent);
         install_fonts(&cc.egui_ctx);
+        shared.lock().unwrap().repaint = Some(cc.egui_ctx.clone());
         // los apagados se guardaban en la ventana; ahora van en la configuración (para los grupos de destinos)
         let old_off: std::collections::BTreeSet<String> = cc.storage.and_then(|st| eframe::get_value(st, OFF_DESTS_KEY)).unwrap_or_default();
         for id in &old_off {
@@ -1549,8 +1556,9 @@ impl eframe::App for App {
                 }
             }
         }
-        // modo gaming: dos veces por segundo basta para la barra de estado; si no, al ritmo de la vista previa
-        ctx.request_repaint_after(Duration::from_millis(if gaming { 500 } else { 1000 / crate::PREVIEW_FPS as u64 }));
+        // el motor la despierta con cada imagen de la vista previa; esto es solo para relojes y avisos (y el modo
+        // gaming, sin vista previa: dos veces por segundo basta para la barra de estado)
+        ctx.request_repaint_after(Duration::from_millis(if gaming { 500 } else { 250 }));
         for (studio, i, label, size, bgra, seq) in fresh {
             if bgra.len() != size.0 as usize * size.1 as usize * 4 {
                 continue;
@@ -1700,6 +1708,17 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_drag_crops_the_source() {
+        // fuente a 2 px por px del lienzo; el borde izquierdo entra 100 px: recorta 200 de la fuente
+        let start = [100, 100, 800, 450];
+        assert_eq!(alt_crop(start, [200, 100, 700, 450], [0; 4], [2.0, 2.0]), ([200, 100, 700, 450], [200, 0, 0, 0]));
+        // abajo hacia fuera con 40 px recortados: se deshace hasta quitarlo, no más
+        assert_eq!(alt_crop(start, [100, 100, 800, 500], [0, 0, 0, 40], [2.0, 2.0]), ([100, 100, 800, 470], [0; 4]));
+        // derecha hacia dentro con recorte ya puesto: se suma
+        assert_eq!(alt_crop(start, [100, 100, 750, 450], [10, 0, 20, 0], [1.0, 1.0]), ([100, 100, 750, 450], [10, 0, 70, 0]));
+    }
 
     #[test]
     fn a_panel_on_a_missing_monitor_comes_back() {

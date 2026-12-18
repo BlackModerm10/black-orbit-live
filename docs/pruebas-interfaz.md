@@ -19,6 +19,7 @@ Unos 30–40 minutos en total. Marca cada punto con ✓ o anota lo que falle.
 - [ ] Captura de una región de pantalla; dos cámaras a la vez (si hay dos).
 - [ ] Filtros nuevos en Propiedades: color key, luma key, nitidez, desenfoque, pixelado, LUT, máscara, modos de fusión.
 - [ ] Copiar y pegar filtros y transformación entre dos capas.
+- [ ] Alt + arrastrar un tirador recorta (la imagen no se deforma); hacia fuera deshace el recorte. Con la capa girada, estira normal.
 - [ ] Exportar la colección a .bolcol e importarla; importar una colección de OBS.
 
 ## 3. Transiciones (5 min)

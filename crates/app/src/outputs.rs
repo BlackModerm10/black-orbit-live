@@ -14,11 +14,12 @@ pub(super) struct Lane {
     pub(super) encs: Vec<Enc>,
     /// Lienzos de paso del fundido (escena saliente, entrante); se crean con el primer cambio de escena.
     pub(super) fade: Option<(Texture, Texture)>,
-    /// Dónde se dibujó cada capa visible de la escena activa (número en la lista, rectángulo), para el editor.
-    pub(super) drawn: Vec<(usize, RECT)>,
+    /// Dónde se dibujó cada capa visible de la escena activa (número en la lista, rectángulo y la parte de la
+    /// fuente que se ve), para el editor.
+    pub(super) drawn: Vec<(usize, RECT, RECT)>,
     /// Modo estudio: la escena que se prepara sin salir al aire, y dónde se dibujó cada capa suya.
     pub(super) studio: Option<Texture>,
-    pub(super) studio_drawn: Vec<(usize, RECT)>,
+    pub(super) studio_drawn: Vec<(usize, RECT, RECT)>,
 }
 
 /// Escalado + NV12 + H.264 (o HEVC/AV1) con unos ajustes concretos.
