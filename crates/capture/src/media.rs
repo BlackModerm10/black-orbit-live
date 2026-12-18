@@ -95,7 +95,20 @@ impl MediaFile {
         let thread = thread::spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
-            match paths.get(*order.first().unwrap_or(&0)).ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "la lista está vacía")).and_then(|p| open(p)) {
+            // el primero que abra: uno roto al principio de una lista no la deja en negro
+            let mut first = Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "la lista está vacía"));
+            for (k, &i) in order.iter().enumerate() {
+                first = open(&paths[i]).map(|r| (r, k));
+                match &first {
+                    Ok(_) => break,
+                    Err(e) if order.len() > 1 => log::warn!("{}: no se pudo abrir ({e}); se salta", paths[i]),
+                    Err(_) => {}
+                }
+            }
+            if let Ok((_, k)) = &first {
+                order.rotate_left(*k);
+            }
+            match first.map(|(r, _)| r) {
                 Ok(r) => {
                     let _ = tx.send(Ok((r.size, r.has_audio)));
                     c.dur_ms.store(r.dur_ms, Ordering::Relaxed);
@@ -272,13 +285,17 @@ fn play(mut r: Reader, paths: &[String], mut order: Vec<usize>, (repeat, shuffle
                     order.swap(0, 1);
                 }
             }
-            match open(&paths[order[next]]) {
-                Ok(n) => (r, pos, path) = (n, next, paths[order[next]].as_str()),
+            // uno que no abre (borrado, dañado) se salta: la lista sigue con el siguiente que sí
+            let Some((n, at_pos)) = (0..order.len()).map(|k| (next + k) % order.len()).filter(|&i| i >= next || repeat).find_map(|i| match open(&paths[order[i]]) {
+                Ok(n) => Some((n, i)),
                 Err(e) => {
-                    log::warn!("{}: no se pudo abrir ({e})", paths[order[next]]);
-                    return;
+                    log::warn!("{}: no se pudo abrir ({e}); se salta", paths[order[i]]);
+                    None
                 }
-            }
+            }) else {
+                return;
+            };
+            (r, pos, path) = (n, at_pos, paths[order[at_pos]].as_str());
             (origin, ended, end_ts) = (at, 0, 0);
             major.clear();
             control.dur_ms.store(r.dur_ms, Ordering::Relaxed);
@@ -336,5 +353,32 @@ fn push_audio(sample: &IMFSample, audio: &Mutex<VecDeque<f32>>) {
         }
         drop(q);
         let _ = buf.Unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_file_in_a_playlist_is_skipped() {
+        // 1 s de silencio en WAV de 16 bits, 48 kHz estéreo
+        let (rate, n) = (48_000u32, 48_000u32);
+        let data = n * 4;
+        let mut wav = [&b"RIFF"[..], &(36 + data).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &2u16.to_le_bytes(), &rate.to_le_bytes(), &(rate * 4).to_le_bytes(), &4u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &data.to_le_bytes()].concat();
+        wav.resize(wav.len() + data as usize, 0);
+        let p = std::env::temp_dir().join(format!("msa-lista-{}.wav", std::process::id()));
+        std::fs::write(&p, wav).unwrap();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap() };
+        let audio = Arc::new(Mutex::new(VecDeque::new()));
+        let m = MediaFile::start(vec!["no/existe.wav".into(), p.to_string_lossy().into_owned()], false, false, false, audio.clone(), |_, _, _| {});
+        assert!(m.is_ok(), "la lista sigue con el que sí abre");
+        let t = Instant::now();
+        while audio.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!audio.lock().unwrap().is_empty(), "suena el segundo archivo");
+        drop(m);
+        let _ = std::fs::remove_file(p);
     }
 }

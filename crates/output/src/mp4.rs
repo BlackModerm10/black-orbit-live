@@ -81,12 +81,12 @@ impl<W: Write> Mp4Writer<W> {
         let (w, h) = self.size;
         let mut avc1 = [&[0u8; 6][..], &1u16.to_be_bytes(), &[0; 16], &(w as u16).to_be_bytes(), &(h as u16).to_be_bytes(), &0x0048_0000u32.to_be_bytes(), &0x0048_0000u32.to_be_bytes(), &[0; 4], &1u16.to_be_bytes(), &[0; 32], &0x18u16.to_be_bytes(), &0xFFFFu16.to_be_bytes()].concat();
         avc1.extend(bx(b"avcC", avcc));
-        moov.extend(trak(1, b"vide", 1000, (w, h), true, &bx(b"avc1", &avc1)));
+        moov.extend(trak(1, b"vide", 1000, (w, h), true, "Vídeo", &bx(b"avc1", &avc1)));
         for (i, a) in self.audio.iter().enumerate() {
             let mut mp4a = [&[0u8; 6][..], &1u16.to_be_bytes(), &[0; 8], &(a.channels as u16).to_be_bytes(), &16u16.to_be_bytes(), &[0; 4], &(a.rate << 16).to_be_bytes()].concat();
             mp4a.extend(esds(&a.config));
             // solo la primera pista suena por defecto; las demás (una por fuente) se eligen en el editor
-            moov.extend(trak(i as u32 + 2, b"soun", a.rate, (0, 0), i == 0, &bx(b"mp4a", &mp4a)));
+            moov.extend(trak(i as u32 + 2, b"soun", a.rate, (0, 0), i == 0, &a.name, &bx(b"mp4a", &mp4a)));
         }
         let trex: Vec<u8> = (1..=n).flat_map(|id| full(b"trex", 0, &[&id.to_be_bytes()[..], &1u32.to_be_bytes(), &[0; 12]].concat())).collect();
         moov.extend(bx(b"mvex", &trex));
@@ -170,17 +170,18 @@ fn full(kind: &[u8; 4], version_flags: u32, body: &[u8]) -> Vec<u8> {
     bx(kind, &[&(version | version_flags).to_be_bytes()[..], body].concat())
 }
 
-fn trak(id: u32, handler: &[u8; 4], timescale: u32, (w, h): (u32, u32), enabled: bool, entry: &[u8]) -> Vec<u8> {
+/// `name`: el nombre de la pista que enseñan los editores y reproductores (en hdlr y en udta/name).
+fn trak(id: u32, handler: &[u8; 4], timescale: u32, (w, h): (u32, u32), enabled: bool, name: &str, entry: &[u8]) -> Vec<u8> {
     let audio = handler == b"soun";
     let flags = if enabled { 3 } else { 2 }; // activa + en la película
     let tkhd = full(b"tkhd", flags, &[&[0u8; 8][..], &id.to_be_bytes(), &[0; 4], &0u32.to_be_bytes(), &[0; 8], &[0; 2], &(audio as u16).to_be_bytes(), &(if audio { 0x0100u16 } else { 0 }).to_be_bytes(), &[0; 2], &MATRIX, &(w << 16).to_be_bytes(), &(h << 16).to_be_bytes()].concat());
     let mdhd = full(b"mdhd", 0, &[&[0u8; 8][..], &timescale.to_be_bytes(), &0u32.to_be_bytes(), &0x55C4u16.to_be_bytes(), &[0; 2]].concat());
-    let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], handler, &[0; 12], b"\0"].concat());
+    let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], handler, &[0; 12], name.as_bytes(), b"\0"].concat());
     let media_header = if audio { full(b"smhd", 0, &[0; 4]) } else { full(b"vmhd", 1, &[0; 8]) };
     let dinf = bx(b"dinf", &full(b"dref", 0, &[&1u32.to_be_bytes()[..], &full(b"url ", 1, &[])].concat()));
     let stbl = [full(b"stsd", 0, &[&1u32.to_be_bytes()[..], entry].concat()), full(b"stts", 0, &[0; 4]), full(b"stsc", 0, &[0; 4]), full(b"stsz", 0, &[0; 8]), full(b"stco", 0, &[0; 4])].concat();
     let minf = bx(b"minf", &[media_header, dinf, bx(b"stbl", &stbl)].concat());
-    bx(b"trak", &[tkhd, bx(b"mdia", &[mdhd, hdlr, minf].concat())].concat())
+    bx(b"trak", &[tkhd, bx(b"mdia", &[mdhd, hdlr, minf].concat()), bx(b"udta", &bx(b"name", name.as_bytes()))].concat())
 }
 
 /// Descriptor MPEG-4 del AAC con su AudioSpecificConfig.

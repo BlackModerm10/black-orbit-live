@@ -31,6 +31,36 @@ fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     v
 }
 
+fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe { CryptProtectData(&blob(data), windows::core::w!("multistream"), Some(&blob(ENTROPY)), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }.map_err(|e| format!("Windows no pudo cifrar la clave: {e}"))?;
+    Ok(take(out))
+}
+
+fn unprotect(data: &[u8]) -> windows::core::Result<Vec<u8>> {
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe { CryptUnprotectData(&blob(data), None, Some(&blob(ENTROPY)), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }?;
+    Ok(take(out))
+}
+
+const SEALED: &str = "dpapi:";
+
+/// Un texto (p. ej. la URL de un panel web, que puede llevar un token) cifrado para guardarlo en un archivo
+/// de texto: «dpapi:» y los bytes en hexadecimal. Si Windows no puede cifrar, queda en claro.
+pub fn seal(text: &str) -> String {
+    match protect(text.as_bytes()) {
+        Ok(b) => SEALED.to_string() + &b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+        Err(_) => text.to_string(),
+    }
+}
+
+/// El texto de `seal`; uno guardado en claro (de antes) se devuelve tal cual. Vacío si no se puede descifrar.
+pub fn unseal(s: &str) -> String {
+    let Some(hex) = s.strip_prefix(SEALED) else { return s.to_string() };
+    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+    bytes.and_then(|b| unprotect(&b).ok()).and_then(|p| String::from_utf8(p).ok()).unwrap_or_default()
+}
+
 /// Si ya hay una clave guardada con ese nombre.
 pub fn exists(name: &str) -> bool {
     path(name).is_ok_and(|p| p.is_file())
@@ -38,9 +68,7 @@ pub fn exists(name: &str) -> bool {
 
 pub fn save(name: &str, url: &str) -> Result<(), String> {
     let p = path(name)?;
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    unsafe { CryptProtectData(&blob(url.as_bytes()), windows::core::w!("multistream"), Some(&blob(ENTROPY)), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }.map_err(|e| format!("Windows no pudo cifrar la clave: {e}"))?;
-    let enc = take(out);
+    let enc = protect(url.as_bytes())?;
     fs::create_dir_all("secrets").map_err(|e| format!("no se pudo crear la carpeta secrets: {e}"))?;
     fs::write(&p, enc).map_err(|e| format!("no se pudo guardar {}: {e}", p.display()))
 }
@@ -48,10 +76,8 @@ pub fn save(name: &str, url: &str) -> Result<(), String> {
 pub fn load(name: &str) -> Result<String, String> {
     let p = path(name)?;
     let enc = fs::read(&p).map_err(|_| format!("no hay clave guardada para «{name}»: escríbela en el panel Destinos"))?;
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    unsafe { CryptUnprotectData(&blob(&enc), None, Some(&blob(ENTROPY)), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }
-        .map_err(|_| format!("la clave de «{name}» no se puede descifrar (¿otro usuario u otro PC?): escríbela de nuevo"))?;
-    String::from_utf8(take(out)).map_err(|_| format!("la clave de «{name}» está dañada: escríbela de nuevo"))
+    let plain = unprotect(&enc).map_err(|_| format!("la clave de «{name}» no se puede descifrar (¿otro usuario u otro PC?): escríbela de nuevo"))?;
+    String::from_utf8(plain).map_err(|_| format!("la clave de «{name}» está dañada: escríbela de nuevo"))
 }
 
 #[cfg(test)]
@@ -68,5 +94,15 @@ mod tests {
         fs::remove_file("secrets/test-roundtrip.bin").unwrap();
         let _ = fs::remove_dir("secrets"); // solo si quedó vacía
         assert!(save("../fuera", url).is_err() && load("a/b").is_err());
+    }
+
+    #[test]
+    fn seals_text_for_plain_files() {
+        let url = "https://streamlabs.com/alert-box/v3/TOKEN123";
+        let s = seal(url);
+        assert!(s.starts_with("dpapi:") && !s.contains("TOKEN123"));
+        assert_eq!(unseal(&s), url);
+        assert_eq!(unseal(url), url, "lo guardado en claro antes se sigue leyendo");
+        assert_eq!(unseal("dpapi:zz"), "");
     }
 }

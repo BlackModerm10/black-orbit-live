@@ -43,5 +43,20 @@
 - Paquete de diagnóstico desde Ajustes, aviso de versión nueva (desactivable), VRAM y CPU del equipo en la barra.
 - CI en GitHub Actions y plantillas de issues.
 
+### Arreglos
+- Una lista de reproducción salta el archivo que no abre en vez de pararse.
+- Un vídeo que no existe se reintenta cada 10 s con un solo aviso (antes, 10 avisos por segundo en el registro).
+- Si la app se cierra durante una repetición, al volver se abre en la escena de antes y no en la del clip.
+- Un destino borrado a mano en `blackorbit.json` ya no impide abrir la app si una fuente estaba silenciada en él.
+- Textos leídos de archivo en UTF-16 o ANSI (el Bloc de notas antiguo y algunos programas de música).
+- Las URL de los paneles web se guardan cifradas en `ventana.ron`; un panel en un monitor que ya no está vuelve al principal.
+- El MP4 convertido lleva el nombre de cada pista («Mezcla», «mic»…).
+- Las grabaciones ya no comparten codificador con una emisión: el bitrate adaptativo no les baja la calidad.
+- Los cambios de bitrate por la red o el límite de subida quedan en el registro.
+- Sin el aviso «no acepta 0 B-frames» en NVIDIA, que ya va sin B-frames.
+
+### Código
+- `main.rs` y `ui.rs` repartidos en módulos: `commands`, `compose`, `outputs` y `ui/{canvas,panels,settings}`.
+
 ## 0.1.0
 - Primera versión.

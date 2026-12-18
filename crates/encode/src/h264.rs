@@ -331,7 +331,10 @@ fn configure(mft: &IMFTransform, width: u32, height: u32, fps: u32, kbps: u32, c
     set(&CODECAPI_AVLowLatencyMode, "baja latencia", VARIANT::from(true));
     // FLV va con composition time 0: sin B-frames. Baja latencia no basta en AMD AMF ni en Intel QSV;
     // hay que fijarlo antes de SetOutputType.
-    set(&CODECAPI_AVEncMPVDefaultBPictureCount, "0 B-frames", VARIANT::from(0u32));
+    // NVIDIA lo rechaza (ya va sin B-frames): sin aviso; si alguno los usara, lo avisa la red de seguridad del DTS
+    if let Err(e) = unsafe { api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32)) } {
+        log::debug!("el codificador no acepta 0 B-frames: {e}");
+    }
 
     let size = (width as u64) << 32 | height as u64;
     let rate = (fps as u64) << 32 | 1;

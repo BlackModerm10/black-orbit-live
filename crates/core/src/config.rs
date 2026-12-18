@@ -1688,6 +1688,11 @@ impl Config {
         if !cfg.audio.iter().any(|a| a.kind == SourceKind::Media) && !cfg.audio.iter().any(|a| a.id == "multimedia") {
             cfg.audio.push(AudioSource::new("multimedia", SourceKind::Media));
         }
+        // un destino o lienzo borrado a mano en el archivo: la fuente deja de nombrarlo en vez de impedir abrir la app
+        let stale: Vec<(usize, String)> = cfg.audio.iter().enumerate().flat_map(|(i, a)| a.muted_on.iter().filter(|m| !cfg.is_output(m)).map(move |m| (i, m.clone()))).collect();
+        for (i, m) in stale {
+            cfg.audio[i].muted_on.retain(|x| *x != m);
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1951,6 +1956,17 @@ mod tests {
 
     fn tmp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("msa-test-{}-{name}.json", std::process::id()))
+    }
+
+    #[test]
+    fn a_deleted_destination_in_the_file_does_not_block_loading() {
+        let mut cfg = Config::sample();
+        cfg.audio[0].muted_on = vec!["borrado".into(), "vertical".into()];
+        let p = tmp("silencio-huerfano");
+        fs::write(&p, serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(cfg.validate().is_err());
+        assert_eq!(Config::load(&p).unwrap().audio[0].muted_on, ["vertical"]);
+        let _ = fs::remove_file(p);
     }
 
     #[test]
