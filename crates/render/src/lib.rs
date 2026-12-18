@@ -583,6 +583,7 @@ impl FrameSlot {
         }
         let t = slot.as_ref().unwrap();
         unsafe { self.device.GetImmediateContext()?.UpdateSubresource(&t.tex, 0, None, px.as_ptr().cast(), width * 4, 0) };
+        self.stored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -608,11 +609,18 @@ pub struct Preview {
     pending: bool,
 }
 
+/// El tamaño de una vista previa con el lado largo de `long`. En enteros: con `f32`, 22 anchos de un lienzo de
+/// 1920 daban un píxel menos, el motor la rehacía en cada tick (no era del tamaño pedido) y no salía ninguna imagen.
+pub fn preview_size((w, h): (u32, u32), long: u32) -> (u32, u32) {
+    let max = w.max(h).max(1) as u64;
+    let side = |s: u32| ((s as u64 * long as u64 / max) as u32).max(2);
+    (side(w), side(h))
+}
+
 impl Preview {
     /// Con el lado largo de `long` píxeles y la forma del lienzo.
     pub fn new(device: &ID3D11Device, canvas: (u32, u32), long: u32) -> Result<Self> {
-        let k = long as f32 / canvas.0.max(canvas.1) as f32;
-        let size = (((canvas.0 as f32 * k) as u32).max(2), ((canvas.1 as f32 * k) as u32).max(2));
+        let size = preview_size(canvas, long);
         let tex = Texture::new(device, size.0, size.1)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
@@ -667,6 +675,17 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preview_has_the_long_side_asked_for() {
+        for canvas in [(1920, 1080), (1080, 1920), (1280, 720), (2560, 1440), (1080, 1080)] {
+            for long in 128..=canvas.0.max(canvas.1) {
+                let (w, h) = preview_size(canvas, long);
+                assert_eq!(w.max(h), long, "{canvas:?} a {long}");
+            }
+        }
+        assert_eq!(preview_size((1920, 1080), 640), (640, 360));
+    }
 
     #[test]
     fn shader_compiles() {

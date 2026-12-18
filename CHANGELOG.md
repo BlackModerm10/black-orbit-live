@@ -57,6 +57,9 @@
 - Sin el aviso «no acepta 0 B-frames» en NVIDIA, que ya va sin B-frames.
 
 ### Fluidez y consumo
+- La vista previa ya no se congela con algunos tamaños de ventana: con lienzos de 1920×1080, 22 anchos daban un píxel menos y el motor la rehacía sin parar (se quedaba la última imagen, como una capa ya quitada).
+- Aviso en el log si la cámara da menos de la mitad de sus FPS (suele ser poca luz con la exposición automática).
+- Los logs nuevos ya no se borran al abrir la app (se ordenaban por nombre y los antiguos «multistream-…» se quedaban).
 - La ventana se dibuja justo cuando llega cada imagen de la vista previa (antes, con su propio reloj desfasado: tirones).
 - Medidores de audio a 30 Hz en vez de 10.
 - Emitiendo, la ventana ya no se redibuja a la frecuencia del monitor: 26 % → 10 % de un núcleo con la app abierta.

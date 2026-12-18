@@ -105,7 +105,8 @@ pub fn init_logging() {
     }
 }
 
-/// Logs ordenados del más antiguo al más nuevo (el nombre lleva la fecha).
+/// Logs ordenados del más antiguo al más nuevo, por la fecha del nombre: por el nombre entero, los
+/// «blackorbit-…» iban antes que los antiguos «multistream-…» y se borraba el de la sesión en curso.
 fn log_files() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(LOG_DIR)
         .map(|d| {
@@ -114,8 +115,13 @@ fn log_files() -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
-    v.sort();
+    v.sort_by_key(|p| log_date(p).to_owned());
     v
+}
+
+fn log_date(p: &Path) -> &str {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name.split_once('-').map_or(name, |(_, date)| date)
 }
 
 pub(crate) fn timestamp() -> String {
@@ -441,6 +447,14 @@ fn reg_read(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_logs_sort_after_the_old_multistream_ones() {
+        let mut v: Vec<PathBuf> = ["blackorbit-2026-12-18-13-00-00.log", "multistream-2026-12-11-10-00-00.log", "blackorbit-2026-12-17-09-00-00.log"].map(PathBuf::from).into();
+        v.sort_by_key(|p| log_date(p).to_owned());
+        assert_eq!(v[0], PathBuf::from("multistream-2026-12-11-10-00-00.log"));
+        assert_eq!(v[2], PathBuf::from("blackorbit-2026-12-18-13-00-00.log"), "el de ahora es el más nuevo y no se borra");
+    }
 
     #[test]
     fn web_urls_are_masked_in_config() {

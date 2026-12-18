@@ -140,6 +140,9 @@ pub(super) struct Cam {
     pub(super) pending: bool,
     pub(super) warned: bool,
     pub(super) failed: Instant,
+    /// Fotogramas contados hasta el último segundo y el peor segundo del minuto (con poca luz bajan solas).
+    pub(super) counted: u32,
+    pub(super) minute_low: Option<u32>,
 }
 
 /// Un texto con variables o de archivo en la lista de fotogramas: su contenido y estilo enteros.

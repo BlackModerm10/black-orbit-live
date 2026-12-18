@@ -1311,6 +1311,13 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                 minute_worst.as_secs_f64() * 1000.0,
                 ws
             );
+            // la cámara que entrega muchos menos fotogramas de los de su modo: casi siempre es la exposición automática
+            for c in cams.values_mut() {
+                let (Some(low), Some(w)) = (c.minute_low.take(), &c.cam) else { continue };
+                if (low as f32) < w.fps / 2.0 {
+                    warn!("la cámara {} llegó a dar solo {low} FPS de {:.0} (se verá a tirones): suele ser poca luz con la exposición automática; da más luz o fija la exposición en los ajustes de la cámara", w.name, w.fps);
+                }
+            }
             (minute_late, minute_worst) = (late, Duration::ZERO);
         }
         // un destino caído no corta los demás (criterio de M4) y se reintenta solo
@@ -1376,6 +1383,16 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                 stored - std::mem::replace(&mut c.counted, stored)
             }).max().unwrap_or(0);
             minute_captured = minute_captured.max(sec.captured);
+            for c in cams.values_mut().filter(|c| c.cam.is_some()) {
+                let stored = c.slot.stored.load(Ordering::Relaxed);
+                // el primer segundo con imagen va a medias (la cámara acaba de abrirse): no cuenta
+                let before = std::mem::replace(&mut c.counted, stored);
+                if before == 0 {
+                    continue;
+                }
+                let got = stored - before;
+                c.minute_low = Some(c.minute_low.map_or(got, |l| l.min(got)));
+            }
             // GAM-10: los instantes de llegada de la captura con más fotogramas (el juego); 5 s de ventana
             let mut best: Vec<i64> = Vec::new();
             for c in captures.values() {
@@ -1532,7 +1549,7 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
             });
             for (dev, mode) in want {
                 let key = cam_key(&dev);
-                let c = cams.entry(key.clone()).or_insert_with(|| Cam { device: dev.clone(), mode, cam: None, slot: Arc::new(FrameSlot::new(&device)), pending: false, warned: false, failed: Instant::now() - Duration::from_secs(60) });
+                let c = cams.entry(key.clone()).or_insert_with(|| Cam { device: dev.clone(), mode, cam: None, slot: Arc::new(FrameSlot::new(&device)), pending: false, warned: false, failed: Instant::now() - Duration::from_secs(60), counted: 0, minute_low: None });
                 // otro modo: se cierra y se abre de nuevo en el mismo hilo (la cámara no se puede abrir dos veces a la vez)
                 let reopen = c.cam.is_some() && c.mode != mode;
                 if !c.pending && (reopen || (c.cam.is_none() && c.failed.elapsed() >= Duration::from_secs(3))) {
