@@ -21,6 +21,14 @@ pub struct ChatLine {
     pub text: String,
     /// «/me …»: se muestra en cursiva y sin «:».
     pub action: bool,
+    /// Insignias que se enseñan («broadcaster», «moderator», «vip», «subscriber»).
+    pub badges: Vec<&'static str>,
+    /// Emotes del texto: bytes [inicio, fin) y enlace de la imagen, en orden y sin solaparse.
+    pub emotes: Vec<(usize, usize, String)>,
+    /// Twitch lo marcó como destacado (canjeado con puntos del canal).
+    pub highlighted: bool,
+    /// Número del mensaje (`chat_seq` al llegar): con él se elige para el directo.
+    pub id: u64,
 }
 
 /// Imagen de un lienzo: nombre, tamaño, píxeles BGRA y contador de versión.
@@ -30,7 +38,7 @@ pub type Camera = (String, (u32, u32), f32, Vec<(u32, u32, u32)>, Vec<String>);
 /// Valores de Propiedades que se están editando.
 type Props = (usize, usize, [i32; 4], [u32; 4], f32, Instant, f32, [f32; 4], [f32; 3], [f32; 2]);
 /// Listas de los selectores (ventanas, apps) y cuándo se pidieron.
-type Pickers = Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>)>>;
+type Pickers = Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>, Vec<String>)>>;
 
 #[derive(Default, Clone)]
 pub struct Shared {
@@ -46,13 +54,31 @@ pub struct Shared {
     /// (id, línea de estado, encendido, es una emisión y no una grabación)
     /// id, línea de estado, encendido, es una emisión, perfil de salida («personalizado» si no es ninguno).
     pub dests: Vec<(String, String, bool, bool, String, u32)>,
-    /// Emisiones de la configuración (id, lienzo): las que no están en `dests` se añadieron y empiezan al reabrir.
+    /// Emisiones de la configuración (id, lienzo): las que no están en `dests` aún se están preparando (o no se
+    /// pudieron preparar; con destinos de la línea de comandos, empiezan al reiniciar el motor).
     pub config_dests: Vec<(String, String)>,
+    /// Opciones de cada destino de la configuración (MUL-13/14, SAL-07, DEL-12).
+    pub dest_opts: Vec<DestOpts>,
+    /// Emisiones apagadas en el panel (no entran en «Iniciar transmisión»; se guardan en la configuración).
+    pub off_dests: std::collections::BTreeSet<String>,
+    /// Grupos de destinos (nombre, encendidos; MUL-20) y perfiles de delay (nombre, segundos; DEL-10).
+    pub dest_groups: Vec<(String, Vec<String>)>,
+    pub delay_profiles: Vec<(String, u32)>,
+    /// Límite de subida total en kbps (0 = sin límite; MUL-15).
+    pub upload_kbps: u32,
+    /// Códecs con codificador por hardware en esta GPU.
+    pub codecs: Vec<msa_core::VideoCodec>,
     /// Destinos de `clave:` cuya clave aún no se guardó: no pueden emitir.
     pub keyless: Vec<String>,
     /// Emisiones a más de 60 FPS (sin perfil, con el lienzo a 180): las plataformas no lo aceptan.
     pub too_fast: Vec<String>,
     pub replay: bool,
+    /// Grabaciones: alguna en pausa (GRA-07), cada cuánto se divide cada una (id, minutos, MB; GRA-11), si se
+    /// inician con el directo (GRA-14) y por qué se pararon solas por falta de disco (GRA-15).
+    pub rec_paused: bool,
+    pub rec_split: Vec<(String, u32, u32)>,
+    pub record_with_stream: bool,
+    pub disk_stopped: Option<String>,
     /// Motor y sistema (las dos primeras líneas de `estado`).
     pub status: Vec<String>,
     /// Último resultado de `probar` por destino.
@@ -65,6 +91,11 @@ pub struct Shared {
     pub transition_ms: u32,
     /// «fundido», «deslizar» o «barrido».
     pub transition_kind: String,
+    /// La transición general entera (con su archivo, punto de corte y suavizado)…
+    pub transition: msa_core::Transition,
+    /// …y las propias de cada lienzo y de cada escena (None = la general).
+    pub canvas_transitions: Vec<(String, Option<msa_core::Transition>)>,
+    pub scene_transitions: Vec<(String, Option<msa_core::Transition>)>,
     /// Modo estudio: la ventana pide la escena en preparación (None = apagado)…
     pub studio: Option<String>,
     /// …y el motor devuelve su vista previa por lienzo (como `previews`).
@@ -77,9 +108,14 @@ pub struct Shared {
     /// Automatizaciones de la config: las lee el hilo que las vigila y las enseña Ajustes.
     pub automations: Vec<msa_core::Automation>,
     pub chat_status: HashMap<String, String>,
+    /// Palabras que resaltan mensajes (CHA-07), el mensaje elegido para el directo y cuándo (CHA-15),
+    /// y el puerto del chat en pantalla (0 = cerrado).
+    pub chat_highlight: Vec<String>,
+    pub chat_featured: Option<(ChatLine, Instant)>,
+    pub chat_port: u16,
     /// La escena cuyas capas están en `canvases`: la de preparación en modo estudio, si no la activa.
     pub edit_scene: String,
-    /// FPS (configurados, con los que corre el motor): difieren hasta reabrir la app.
+    /// FPS (configurados, con los que corre el motor): difieren hasta reiniciar el motor.
     pub fps: (u32, u32),
     /// El juego está delante: vista previa en pausa (modo gaming).
     pub gaming: bool,
@@ -88,8 +124,48 @@ pub struct Shared {
     pub hotkeys: Vec<(String, String)>,
     /// Lado largo en píxeles reales con que se ve cada vista previa (la ventana lo pide; 0 = sin decir).
     pub preview_want: Vec<u32>,
-    /// Cámara abierta: nombre, tamaño, FPS, modos que tiene (ancho, alto, FPS) y cámaras conectadas.
-    pub camera: Option<Camera>,
+    /// Cámaras abiertas, por el dispositivo que dicen sus capas (`None`: las capas sin dispositivo): nombre,
+    /// tamaño, FPS, modos que tiene (ancho, alto, FPS) y cámaras conectadas.
+    pub cameras: Vec<(Option<String>, Camera)>,
+    /// Lienzos de la configuración y su resolución (difiere de la de `canvases` hasta reiniciar el motor).
+    pub canvas_cfg: Vec<(String, (u32, u32))>,
+    /// Escena de respaldo si se pierde la captura en directo (SEG-13).
+    pub fallback_scene: Option<String>,
+    /// Carpeta de cada escena de `scenes`, en el mismo orden (ESC-05).
+    pub scene_folders: Vec<Option<String>>,
+    /// Plantillas de escena guardadas (ESC-13).
+    pub templates: Vec<String>,
+    /// La ventana Multiview está abierta (EST-07): el motor dibuja entonces una miniatura de cada escena…
+    pub multiview: bool,
+    /// …que deja aquí, como `previews` pero con el nombre de la escena.
+    pub thumbs: Vec<Preview>,
+    /// Por destino: fuentes visibles de su lienzo y audio que se oye en él con la escena al aire (EST-10).
+    pub dest_check: Vec<(String, Vec<String>, Vec<String>)>,
+    /// Para las automatizaciones (MAC-08): estado de cada destino, si se graba y cuántos replays se guardaron.
+    pub links: Vec<(String, &'static str)>,
+    pub recording: bool,
+    pub replay_saves: u32,
+    /// Adelanto del audio (ms) y perfil de rendimiento de la configuración.
+    pub audio_lead_ms: u32,
+    pub profile: msa_core::PerfProfile,
+    /// Recorte por sobrecarga en marcha (GAM-14): 0 nada, 1 vista previa a 10 FPS, 2 apagada.
+    pub degraded: u8,
+    /// «Medir impacto» (GAM-09): progreso o resultado.
+    pub impact: Option<String>,
+    /// Última prueba de subida (AUT-06): texto y kbps medidos (0 si falló).
+    pub upload_test: Option<(String, u32)>,
+}
+
+/// Opciones de un destino para su ventana.
+#[derive(Default, Clone)]
+pub struct DestOpts {
+    pub id: String,
+    pub adaptive: bool,
+    pub priority: u8,
+    pub codec: msa_core::VideoCodec,
+    /// Puede ir en HEVC o AV1: grabación .mkv o emisión a YouTube (Enhanced RTMP).
+    pub other_codecs: bool,
+    pub cut_on_stop: bool,
 }
 
 /// Números de la barra de estado.
@@ -101,6 +177,10 @@ pub struct Bar {
     /// CPU de la app en % de un núcleo.
     pub cpu: f64,
     pub ram_mb: f64,
+    /// CPU de todo el equipo en %.
+    pub sys_cpu: f64,
+    /// Memoria de vídeo de la app.
+    pub vram_mb: Option<f64>,
 }
 
 /// Paleta de Black Orbit: los temas de blackmoderm.netlify.app (Nebula, Supernova, Matrix y Void). El fondo,
@@ -430,12 +510,16 @@ fn status_bar(ui: &mut egui::Ui, s: &Shared) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let b = &s.bar;
             let mono = |t: String| RichText::new(t).small().monospace().color(nebula::muted());
+            if let Some(v) = b.vram_mb {
+                ui.label(mono(format!("VRAM {v:.0} MB")));
+            }
             ui.label(mono(format!("RAM {:.0} MB", b.ram_mb)));
-            ui.label(mono(format!("CPU {:.0} %", b.cpu)));
+            ui.label(mono(format!("CPU {:.0} % · equipo {:.0} %", b.cpu, b.sys_cpu))).on_hover_text("La app en % de un núcleo · todo el equipo en %");
             if let Some((g, e)) = b.gpu {
                 ui.label(mono(format!("GPU {g:.0} % · cod. {e:.0} %")));
             }
-            let fps_color = if b.fps + 2 < 60 && b.fps > 0 { Color32::LIGHT_RED } else { nebula::cyan() };
+            // en rojo si el motor no llega a sus FPS (antes comparaba siempre con 60: un lienzo a 30 salía en rojo)
+            let fps_color = if b.fps > 0 && b.fps + 2 < s.fps.1 { Color32::LIGHT_RED } else { nebula::cyan() };
             ui.label(RichText::new(format!("{} fps", b.fps)).small().monospace().color(fps_color));
         });
     });
@@ -478,6 +562,11 @@ pub struct LayerBox {
     pub key: Option<(String, [f32; 3])>,
     /// Radio de las esquinas y grosor del marco (px del lienzo) y color del marco.
     pub frame: Option<(f32, f32, String)>,
+    /// Estirar o rellenar recortando (los dos `false`: encajar).
+    pub stretch: bool,
+    pub fill: bool,
+    /// Los demás filtros de vídeo, el modo de fusión y los apagados.
+    pub fx: msa_core::VideoFx,
     /// Si es de texto: fuente, tamaño, color RGBA (0–1) y negrita.
     pub text: Option<(String, f32, [f32; 4], bool)>,
 }
@@ -497,8 +586,18 @@ pub struct AudioRow {
     /// Se oye por los auriculares.
     pub monitor: bool,
     pub delay_ms: u32,
-    /// Filtros activos en orden: nombre («ruido», «puerta», «compresor», «limitador», «ganancia») y dB (ganancia).
-    pub filters: Vec<(String, f32)>,
+    /// La cadena de filtros en orden, apagados incluidos.
+    pub filters: Vec<msa_core::FilterSlot>,
+    /// Oculta en el mezclador (sale en Ajustes › Audio).
+    pub hidden: bool,
+    /// Es un micrófono: el engranaje ofrece los presets de voz.
+    pub mic: bool,
+    /// Es la única que suena por los auriculares.
+    pub solo: bool,
+    /// Se escucha sin filtros por los auriculares.
+    pub raw_monitor: bool,
+    /// Volumen propio en la escena en el aire.
+    pub scene_volume: Option<f32>,
 }
 
 /// Preferencias de la interfaz: van en `ventana.ron`, no en la configuración de la emisión.
@@ -507,6 +606,23 @@ const THEME_KEY: &str = "tema";
 const OFF_DESTS_KEY: &str = "destinos-apagados";
 const DOCK_H_KEY: &str = "alto-paneles";
 const WIZARD_KEY: &str = "asistente-visto";
+const SAFE_KEY: &str = "areas-seguras";
+const UPDATES_KEY: &str = "buscar-actualizaciones";
+/// Control remoto: encendido, puerto y si se permite la red local (la contraseña va cifrada en secrets/).
+const REMOTE_KEY: &str = "control-remoto";
+const PANELS_KEY: &str = "paneles-web";
+
+/// Panel web en su propia ventana (PAN-16): nombre, URL, posición y tamaño (x, y, ancho, alto) y si estaba abierto.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct WebPanel {
+    name: String,
+    url: String,
+    rect: [i32; 4],
+    open: bool,
+}
+
+/// Resultado de medir el codificador, que llega de otro hilo (None = midiendo).
+type Bench = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
 
 /// Estado del asistente: paso, respuestas y el equipo (se lee al abrirlo).
 struct Wizard {
@@ -516,6 +632,10 @@ struct Wizard {
     hw: crate::diag::Hardware,
     use_fps: bool,
     use_profiles: bool,
+    /// Ajustes de Windows (NEW-08), leídos al abrirlo.
+    win: crate::diag::WinChecks,
+    /// Medida del codificador (AUT-05): None = sin pedir; dentro, None = midiendo.
+    bench: Option<Bench>,
 }
 /// Acentos para elegir con un clic.
 const ACCENTS: [(&str, [u8; 3]); 6] = [("Lila", nebula::ACCENT_DEFAULT), ("Cian", [0x2f, 0xb8, 0xd8]), ("Rosa", [0xe0, 0x4f, 0x9a]), ("Verde", [0x2f, 0xb3, 0x7a]), ("Naranja", [0xe8, 0x84, 0x2c]), ("Azul", [0x3d, 0x7b, 0xf0])];
@@ -526,6 +646,8 @@ pub struct App {
     textures: Vec<(TextureHandle, u64)>,
     /// Vista previa de la escena en preparación (modo estudio), por lienzo.
     studio_textures: Vec<(TextureHandle, u64)>,
+    /// Miniatura de cada escena en el Multiview (EST-07).
+    thumb_textures: HashMap<String, (TextureHandle, u64)>,
     /// Volumen que se está moviendo o que se acaba de mandar: manda sobre el del motor un momento.
     vols: HashMap<String, (f32, Option<Instant>)>,
     edit: Edit,
@@ -536,6 +658,8 @@ pub struct App {
     started: Option<Instant>,
     /// Avisos flotantes abajo a la derecha: es error, texto, cuándo llegó y cuántas veces seguidas.
     toasts: Vec<(bool, String, Instant, u32)>,
+    /// Servidor de control remoto en marcha y con qué puerto, red y contraseña (None si no se pudo abrir).
+    remote: Option<((u16, bool, String), Option<crate::remote::Server>)>,
 }
 
 impl App {
@@ -632,17 +756,94 @@ impl App {
         }
     }
 
+    /// Multiview (EST-07): vista previa y programa grandes arriba y todas las escenas abajo. Clic en una escena: a
+    /// preparación en modo estudio, o al aire sin él; doble clic, al aire.
+    fn multiview_window(&mut self, ctx: &egui::Context, s: &Shared, cmds: &mut Vec<String>) {
+        if !self.edit.multiview {
+            return;
+        }
+        let program = self.textures.first().map(|t| t.0.clone());
+        let preview = if self.edit.studio { self.studio_textures.first().map(|t| t.0.clone()) } else { program.clone() };
+        let ratio = s.canvases.first().map_or(9.0 / 16.0, |c| c.0.1 as f32 / c.0.0.max(1) as f32);
+        let (thumbs, e) = (&self.thumb_textures, &mut self.edit);
+        let mut open = true;
+        tool_window(ctx, "multiview", "Multiview", [960.0, 680.0], &mut open, |ui| {
+            let w = (ui.available_width() - 12.0) / 2.0;
+            ui.horizontal(|ui| {
+                screen(ui, preview.as_ref(), egui::vec2(w, w * ratio), if e.studio { "Vista previa" } else { "Vista previa (sin modo estudio, es el programa)" }, nebula::GREEN);
+                screen(ui, program.as_ref(), egui::vec2(w, w * ratio), "Programa", nebula::LIVE);
+            });
+            ui.add_space(8.0);
+            let tw = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0 - 1.0;
+            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for sc in &s.scenes {
+                        let color = if *sc == s.scene { nebula::LIVE } else if e.studio && *sc == e.preview_scene { nebula::GREEN } else { nebula::border() };
+                        let r = screen(ui, thumbs.get(sc).map(|t| &t.0), egui::vec2(tw, tw * ratio), &capitalize(sc), color);
+                        if r.double_clicked() && e.studio {
+                            e.preview_scene = sc.clone();
+                            transition(s, e, cmds);
+                        } else if r.clicked() && e.studio {
+                            (e.preview_scene, e.sel) = (sc.clone(), None);
+                        } else if r.clicked() && *sc != s.scene {
+                            cmds.push(format!("escena {sc}"));
+                        }
+                    }
+                });
+            });
+        });
+        e.multiview = open;
+    }
+
     pub fn new(cc: &eframe::CreationContext, shared: Arc<Mutex<Shared>>, tx: Sender<String>) -> Self {
         let mut edit = Edit::default();
         edit.theme = cc.storage.and_then(|st| eframe::get_value(st, THEME_KEY)).unwrap_or(0);
         // el violeta de serie de antes pasa al lila de Black Orbit; un acento elegido a mano se respeta
         edit.accent = cc.storage.and_then(|st| eframe::get_value(st, ACCENT_KEY)).filter(|c| *c != [0x7c, 0x6c, 0xf2]).unwrap_or(nebula::THEMES[edit.theme.min(3)].accent);
         install_fonts(&cc.egui_ctx);
-        edit.off_dests = cc.storage.and_then(|st| eframe::get_value(st, OFF_DESTS_KEY)).unwrap_or_default();
+        // los apagados se guardaban en la ventana; ahora van en la configuración (para los grupos de destinos)
+        let old_off: std::collections::BTreeSet<String> = cc.storage.and_then(|st| eframe::get_value(st, OFF_DESTS_KEY)).unwrap_or_default();
+        for id in &old_off {
+            let _ = tx.send(format!("destino-incluir {id} no"));
+        }
         apply_theme(&cc.egui_ctx, edit.theme, edit.accent);
         edit.dock_h = cc.storage.and_then(|st| eframe::get_value(st, DOCK_H_KEY)).unwrap_or(300.0);
         edit.wizard_seen = cc.storage.and_then(|st| eframe::get_value(st, WIZARD_KEY)).unwrap_or(false);
-        Self { shared, tx, textures: Vec::new(), studio_textures: Vec::new(), vols: HashMap::new(), edit, live_since: None, rec_since: None, started: None, toasts: Vec::new() }
+        edit.safe_areas = cc.storage.and_then(|st| eframe::get_value(st, SAFE_KEY)).unwrap_or(false);
+        // se puede apagar en Ajustes › General: es la única conexión que la app hace por su cuenta
+        edit.no_updates = cc.storage.and_then(|st| eframe::get_value(st, UPDATES_KEY)).unwrap_or(false);
+        if !edit.no_updates {
+            crate::update::spawn_check();
+        }
+        (edit.remote_on, edit.remote_port, edit.remote_lan) = cc.storage.and_then(|st| eframe::get_value(st, REMOTE_KEY)).unwrap_or((false, crate::remote::DEFAULT_PORT, false));
+        if edit.remote_on {
+            edit.set_remote_password(false);
+        }
+        edit.web_panels = cc.storage.and_then(|st| eframe::get_value(st, PANELS_KEY)).unwrap_or_default();
+        for i in 0..edit.web_panels.len() {
+            if edit.web_panels[i].open {
+                edit.open_panel(i);
+            }
+        }
+        Self { shared, tx, textures: Vec::new(), studio_textures: Vec::new(), thumb_textures: HashMap::new(), vols: HashMap::new(), edit, live_since: None, rec_since: None, started: None, toasts: Vec::new(), remote: None }
+    }
+
+    /// Arranca, para o reinicia el servidor de control remoto cuando cambian sus ajustes.
+    fn sync_remote(&mut self) {
+        let e = &mut self.edit;
+        let want = e.remote_on.then(|| (e.remote_port, e.remote_lan, e.remote_pw.clone()));
+        if want.as_ref() == self.remote.as_ref().map(|r| &r.0) {
+            return;
+        }
+        self.remote = None; // suelta el puerto antes de abrir el nuevo
+        self.remote = want.map(|w| {
+            let srv = crate::remote::start(w.0, w.1, w.2.clone(), self.shared.clone(), self.tx.clone());
+            e.remote_err = srv.as_ref().err().cloned();
+            if let Some(err) = &e.remote_err {
+                log::warn!("{err}");
+            }
+            (w, srv.ok())
+        });
     }
 }
 
@@ -655,13 +856,14 @@ enum SrcKind {
     Web,
     Imagen,
     Video,
+    Presentacion,
     Escena,
     Texto,
     Color,
 }
 
 impl SrcKind {
-    const ALL: [SrcKind; 9] = [SrcKind::Pantalla, SrcKind::Ventana, SrcKind::Camara, SrcKind::Web, SrcKind::Imagen, SrcKind::Video, SrcKind::Escena, SrcKind::Texto, SrcKind::Color];
+    const ALL: [SrcKind; 10] = [SrcKind::Pantalla, SrcKind::Ventana, SrcKind::Camara, SrcKind::Web, SrcKind::Imagen, SrcKind::Presentacion, SrcKind::Video, SrcKind::Escena, SrcKind::Texto, SrcKind::Color];
     fn label(self) -> &'static str {
         match self {
             SrcKind::Pantalla => "Captura de pantalla",
@@ -670,6 +872,7 @@ impl SrcKind {
             SrcKind::Web => "Navegador (cualquier página)",
             SrcKind::Imagen => "Imagen",
             SrcKind::Video => "Vídeo o audio",
+            SrcKind::Presentacion => "Presentación de imágenes",
             SrcKind::Escena => "Escena (grupo reutilizable)",
             SrcKind::Texto => "Texto",
             SrcKind::Color => "Color",
@@ -706,6 +909,7 @@ fn pretty(name: &str) -> (&'static str, String) {
         "web" => ("web", format!("Navegador · {}", rest.trim_start_matches("https://").trim_start_matches("http://"))),
         "imagen" => ("imagen", rest.to_string()),
         "video" => ("video", rest.to_string()),
+        "presentación" => ("imagen", format!("Presentación {rest}")),
         "escena" => ("escena", format!("Escena {rest}")),
         "texto" => ("texto", format!("Texto {rest}")),
         "color" => ("color", format!("Color {rest}")),
@@ -774,6 +978,25 @@ fn dropped_layer(path: &std::path::Path) -> Option<String> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     let kind = if IMAGES.contains(&ext.as_str()) { "imagen" } else if MEDIA.contains(&ext.as_str()) { "video" } else { return None };
     Some(format!("{kind} {}", path.display()))
+}
+
+/// Una pantalla del Multiview: la imagen encajada en `size` con su título y un borde de color; se pulsa entera.
+fn screen(ui: &mut egui::Ui, tex: Option<&TextureHandle>, size: egui::Vec2, title: &str, border: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(size + egui::vec2(0.0, 18.0), egui::Sense::click());
+    let area = egui::Rect::from_min_size(r.min + egui::vec2(0.0, 18.0), size);
+    let p = ui.painter();
+    p.text(r.min, egui::Align2::LEFT_TOP, title, egui::FontId::proportional(12.0), nebula::text());
+    p.rect_filled(area, 4.0, Color32::BLACK);
+    match tex {
+        Some(t) => {
+            let ar = t.aspect_ratio();
+            let fit = if area.aspect_ratio() > ar { egui::vec2(area.height() * ar, area.height()) } else { egui::vec2(area.width(), area.width() / ar) };
+            p.image(t.id(), egui::Rect::from_center_size(area.center(), fit), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => drop(p.text(area.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(16.0), nebula::muted())),
+    }
+    p.rect_stroke(area, 4.0, egui::Stroke::new(if resp.hovered() { 2.5 } else { 1.5 }, border), egui::StrokeKind::Inside);
+    resp
 }
 
 /// Etiqueta pequeña con fondo, como «Vertical» en un destino.
@@ -922,6 +1145,18 @@ fn platform_logo(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
     Some(t)
 }
 
+/// Textura de un emote del chat, si ya se descargó (`chat::emote_image` la pide si no).
+fn emote_texture(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+    let key = egui::Id::unique(("emote", url));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return Some(t);
+    }
+    let img = crate::chat::emote_image(url)?;
+    let t = ctx.load_texture(format!("emote-{url}"), egui::ColorImage::from_rgba_premultiplied([img.0 as usize, img.1 as usize], &img.2), TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(key, t.clone()));
+    Some(t)
+}
+
 /// Nombre para mostrar de un destino: «youtube-vertical» → «YouTube» (el lienzo va en su etiqueta), «kick-2» → «Kick 2».
 fn dest_title(id: &str, canvases: &[&str]) -> String {
     let words: Vec<&str> = id.split(['-', '_', ' ']).filter(|w| !w.is_empty() && !canvases.contains(w)).collect();
@@ -1005,6 +1240,10 @@ struct Viewer<'a> {
 pub struct Edit {
     /// Proyector a pantalla completa: (lienzo, pantalla).
     projector: Option<(usize, usize)>,
+    /// Ventana Multiview abierta (EST-07).
+    multiview: bool,
+    /// Carpeta que se escribe en «Mover a carpeta…» (ESC-05).
+    folder_name: String,
     /// Lienzo elegido al añadir un destino.
     new_dest_lane: usize,
     /// (lienzo, capa) seleccionada.
@@ -1028,6 +1267,8 @@ pub struct Edit {
     key_msg: String,
     /// Transición mientras se arrastra (manda sobre la del motor un momento).
     trans: Option<(u32, Instant)>,
+    /// Punto de corte (ms) y suavizado (%) mientras se arrastran.
+    trans_extra: Option<(u32, u32, Instant)>,
     /// Acción a la que se le está asignando un atajo (se espera la combinación) y el último aviso.
     hk_capture: Option<String>,
     hk_msg: String,
@@ -1039,14 +1280,26 @@ pub struct Edit {
     focus: Option<usize>,
     /// Vista previa a tamaño real: un píxel del lienzo, un píxel de la pantalla (con barras para moverse).
     one_to_one: bool,
+    /// Áreas seguras de TikTok, Reels y Shorts sobre el lienzo vertical (EST-08).
+    safe_areas: bool,
+    /// Avisos de la comprobación previa al pulsar «Iniciar transmisión» (se pide confirmar).
+    preflight: Option<Vec<String>>,
+    /// Confirmado: añadir una captura a la escena que está en directo (SEG-06).
+    confirm_live: bool,
+    /// No buscar versiones nuevas al abrir.
+    no_updates: bool,
     /// Lado largo que se le pide al motor para cada vista previa (se manda al empezar el siguiente fotograma).
     want: Vec<u32>,
-    /// Se cambió un perfil: avisar de que se aplica al reabrir la app.
+    /// Se cambió un perfil: avisar de que, emitiendo, se reconecta con él.
     profile_note: bool,
     /// Delay a medida que se está escribiendo, en segundos.
     delay_custom: u32,
     /// FPS a medida que se están escribiendo.
     fps_custom: u32,
+    /// Adelanto del audio a medida que se escribe (None = el de la configuración).
+    lead_edit: Option<u32>,
+    /// División de cada grabación (minutos, MB) a medida que se escribe.
+    split_edit: HashMap<String, (u32, u32)>,
     /// Pantallas y ventanas para los menús de captura y cuándo se leyeron. Se leen en otro hilo: recorrer las
     /// ventanas tarda y aquí se tiene el estado compartido con el motor, que no puede esperar.
     pickers: Pickers,
@@ -1060,6 +1313,13 @@ pub struct Edit {
     add_to: usize,
     add_pick: (usize, String),
     img_path: String,
+    /// «Solo una región» de la pantalla al añadirla: x, y, ancho y alto en píxeles de la pantalla.
+    region: Option<[u32; 4]>,
+    /// Carpetas o imágenes de la presentación que se está añadiendo, y segundos por imagen.
+    slide_paths: Vec<String>,
+    slide_secs: u32,
+    /// Cámara elegida al añadir una (vacío: la misma que las demás capas).
+    cam_pick: String,
     /// Escena elegida para mostrar dentro de otra.
     scene_pick: String,
     settings_open: bool,
@@ -1067,17 +1327,40 @@ pub struct Edit {
     chat_open: bool,
     chat_filter: Option<String>,
     chat_input: String,
+    /// Palabra a resaltar que se está escribiendo.
+    chat_word: String,
     /// Asistente de configuración abierto (y si ya se enseñó una vez: se abre solo la primera vez).
     wizard: Option<Wizard>,
     auto_form: AutoForm,
     wizard_seen: bool,
     settings_tab: usize,
+    /// Control remoto (EXT-03): lo arranca y para `App::sync_remote` según estos valores.
+    remote_on: bool,
+    remote_port: u16,
+    remote_lan: bool,
+    remote_pw: String,
+    remote_show_pw: bool,
+    remote_err: Option<String>,
+    lan_ip: Option<String>,
+    /// Paneles web guardados, los abiertos (nombre, ventana) y el formulario para añadir uno.
+    web_panels: Vec<WebPanel>,
+    open_panels: Vec<(String, web::Panel)>,
+    panel_name: String,
+    panel_url: String,
     /// Ventana de ese destino abierta.
     dest_win: Option<String>,
     /// Fuente copiada (Ctrl+C): escena, lienzo y número.
     clip: Option<(String, String, usize)>,
-    /// Destinos apagados: «Iniciar transmisión» no los incluye.
+    /// Destinos apagados: «Iniciar transmisión» no los incluye. Copia de `Shared::off_dests` (la última, en `off_seen`).
     off_dests: std::collections::BTreeSet<String>,
+    off_seen: std::collections::BTreeSet<String>,
+    /// Nombre de grupo de destinos o de perfil de delay que se está escribiendo.
+    group_name: String,
+    delay_name: String,
+    /// Límite de subida a medida que se escribe.
+    upload_edit: u32,
+    /// Diálogo «Detener transmisión» con delay pendiente (DEL-12).
+    stop_ask: bool,
     accent: [u8; 3],
     /// Tema de nebula::THEMES.
     theme: usize,
@@ -1090,18 +1373,6 @@ pub struct Edit {
     /// Modo estudio: se edita `preview_scene` sin que salga al aire hasta pulsar «Transición».
     studio: bool,
     preview_scene: String,
-}
-
-/// Vuelve a abrir la app con los mismos argumentos en cuanto esta se cierre (atajos y captura quedan libres).
-fn reopen() -> std::io::Result<()> {
-    let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let exe = std::env::current_exe()?;
-    let args: Vec<String> = std::env::args().skip(1).map(|a| q(&a)).collect();
-    let mut script = format!("Wait-Process -Id {}; Start-Process -FilePath {} -WorkingDirectory {}", std::process::id(), q(&exe.to_string_lossy()), q(&std::env::current_dir()?.to_string_lossy()));
-    if !args.is_empty() {
-        script += &format!(" -ArgumentList {}", args.join(","));
-    }
-    std::process::Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]).spawn().map(drop)
 }
 
 /// Valores de delay listos para elegir (DEL-04), en segundos.
@@ -1145,7 +1416,8 @@ const ROT_HANDLE: f32 = 28.0;
 /// (con Shift se mantiene la proporción).
 /// Menú de una fuente (clic derecho en la vista previa o en la lista).
 /// Devuelve `MENU_PROPS` o `MENU_COPY` si se pidió abrir las propiedades o copiar la capa.
-fn layer_menu(ui: &mut egui::Ui, (scene, canvas): (&str, &str), size: (u32, u32), li: usize, b: &LayerBox, count: usize, cmds: &mut Vec<String>) -> u8 {
+/// Con una fuente copiada (`clip`), también se pegan sus filtros o su transformación en esta (DIN-13).
+fn layer_menu(ui: &mut egui::Ui, (scene, canvas): (&str, &str), size: (u32, u32), (li, count): (usize, usize), b: &LayerBox, clip: Option<&(String, String, usize)>, cmds: &mut Vec<String>) -> u8 {
     ui.set_min_width(190.0);
     ui.label(RichText::new(shown_name(b)).strong());
     ui.separator();
@@ -1172,6 +1444,17 @@ fn layer_menu(ui: &mut egui::Ui, (scene, canvas): (&str, &str), size: (u32, u32)
     if ui.add(egui::Button::new("Copiar").shortcut_text("Ctrl+C")).clicked() {
         ask = MENU_COPY;
         ui.close();
+    }
+    // de la fuente copiada a esta (no a sí misma)
+    let from = clip.filter(|c| (c.0.as_str(), c.1.as_str(), c.2) != (scene, canvas, li));
+    for (text, cmd, tip) in [("Pegar filtros", "capa-copiar-filtros", "Color, pantalla verde, marco y filtros de vídeo de la fuente copiada"), ("Pegar transformación", "capa-copiar-transformacion", "Posición, tamaño, recorte, giro, espejo y ajuste de la fuente copiada")] {
+        let hint = if from.is_some() { tip } else { "Copia antes otra fuente (Ctrl+C)" };
+        if ui.add_enabled(from.is_some(), egui::Button::new(text)).on_hover_text(hint).on_disabled_hover_text(hint).clicked()
+            && let Some((fs, fc, fl)) = from
+        {
+            cmds.push(format!("{cmd} {fs} {fc} {fl} {scene} {canvas} {li}"));
+            ui.close();
+        }
     }
     ui.separator();
     let mut item = |ui: &mut egui::Ui, on: bool, text: &str, cmd: String| {
@@ -1202,6 +1485,178 @@ fn layer_menu(ui: &mut egui::Ui, (scene, canvas): (&str, &str), size: (u32, u32)
         ui.close();
     }
     ask
+}
+
+/// Cabecera de un filtro de vídeo: título, casilla para encenderlo o apagarlo sin perder sus valores (si tiene)
+/// y «Restablecer» (devuelve `true` si se pulsó: quién llama manda el comando que lo quita).
+fn filter_header(ui: &mut egui::Ui, title: &str, fx: &msa_core::VideoFx, name: &str, set: bool, target: &str, cmds: &mut Vec<String>) -> bool {
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        heading(ui, title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            reset = ui.add_enabled(set, egui::Button::new("Restablecer").small()).clicked();
+            if set {
+                let mut on = fx.on(name);
+                if ui.checkbox(&mut on, "Activo").on_hover_text("Apagado no se aplica, pero guarda sus valores").changed() {
+                    cmds.push(format!("filtro-capa {target} {name} {}", if on { "si" } else { "no" }));
+                }
+            }
+        });
+    });
+    reset
+}
+
+/// Deslizador de un filtro: mientras se arrastra (y un momento después, lo que tarda el motor) manda su valor;
+/// devuelve el valor al soltarlo.
+fn fx_slider(ui: &mut egui::Ui, id: (&str, &str), value: f32, range: std::ops::RangeInclusive<f32>, suffix: &str) -> Option<f32> {
+    let id = egui::Id::unique(id);
+    let now = ui.input(|i| i.time);
+    let mut v = ui.data(|d| d.get_temp::<(f32, f64)>(id)).filter(|(_, t)| now - t < 0.6).map_or(value, |(v, _)| v);
+    let r = ui.add(egui::Slider::new(&mut v, range).suffix(suffix).fixed_decimals(0));
+    if r.changed() || r.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, (v, now)));
+    }
+    (r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus())).then_some(v)
+}
+
+/// Filtros de vídeo de Propiedades (FVI-04…15, DIN-15, DIN-18): cada uno con su casilla de activo y «Restablecer».
+fn fx_ui(ui: &mut egui::Ui, b: &LayerBox, target: &str, cmds: &mut Vec<String>) {
+    let fx = &b.fx;
+    let muted = |ui: &mut egui::Ui, t: &str| {
+        ui.label(RichText::new(t).color(nebula::muted()));
+    };
+    let pct = |v: f32| (v * 100.0).round();
+    ui.add_space(6.0);
+    if filter_header(ui, "Color key", fx, "color-key", fx.color_key.is_some(), target, cmds) {
+        cmds.push(format!("color-key {target} no"));
+    }
+    let (color, sim, smooth) = fx.color_key.as_ref().map_or(("#00FF00", 30.0, 8.0), |k| (k.color.as_str(), pct(k.similarity), pct(k.smoothness)));
+    let ck = |c: &str, s: f32, m: f32| format!("color-key {target} {c} {} {}", s.round(), m.round());
+    egui::Grid::new("color-key").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        muted(ui, "Color");
+        let mut c = msa_core::parse_color(color).map_or(Color32::GREEN, |c| Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8));
+        if ui.color_edit_button_srgba(&mut c).on_hover_text("Color que se quita (por distancia RGB)").changed() {
+            let [r, g, bl, _] = c.to_srgba_unmultiplied();
+            cmds.push(ck(&format!("#{r:02X}{g:02X}{bl:02X}"), sim, smooth));
+        }
+        ui.end_row();
+        muted(ui, "Similitud");
+        if let Some(v) = fx_slider(ui, (target, "ck-sim"), sim, 0.0..=100.0, " %") {
+            cmds.push(ck(color, v, smooth));
+        }
+        ui.end_row();
+        muted(ui, "Suavizado");
+        if let Some(v) = fx_slider(ui, (target, "ck-suave"), smooth, 0.0..=100.0, " %") {
+            cmds.push(ck(color, sim, v));
+        }
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    if filter_header(ui, "Luma key", fx, "luma", fx.luma_key.is_some(), target, cmds) {
+        cmds.push(format!("luma {target} no"));
+    }
+    let lk = fx.luma_key.map_or([0.0, 100.0, 5.0], |k| [pct(k.min), pct(k.max), pct(k.smoothness)]);
+    egui::Grid::new("luma").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        for (i, name, tip) in [(0, "Mínimo", "Lo más oscuro que esto se vuelve transparente"), (1, "Máximo", "Lo más claro que esto se vuelve transparente"), (2, "Suavizado", "Borde suave")] {
+            ui.label(RichText::new(name).color(nebula::muted())).on_hover_text(tip);
+            if let Some(v) = fx_slider(ui, (target, name), lk[i], 0.0..=100.0, " %") {
+                let mut n = lk;
+                n[i] = v.round();
+                // el mínimo nunca pasa del máximo
+                if i == 0 { n[1] = n[1].max(n[0]) } else if i == 1 { n[0] = n[0].min(n[1]) }
+                cmds.push(format!("luma {target} {} {} {}", n[0], n[1], n[2]));
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(6.0);
+    // nitidez, desenfoque y pixelado: un número cada uno (0 = sin)
+    for (title, name, cmd, value, range, suffix) in [
+        ("Nitidez", "nitidez", "nitidez", pct(fx.sharpen), 0.0..=100.0, " %"),
+        ("Desenfoque", "desenfoque", "desenfoque", fx.blur, 0.0..=msa_core::MAX_BLUR, " px"),
+        ("Pixelado", "pixelado", "pixelado", fx.pixelate as f32, 0.0..=64.0, " px"),
+    ] {
+        if filter_header(ui, title, fx, name, value > 0.0, target, cmds) {
+            cmds.push(format!("{cmd} {target} 0"));
+        }
+        if let Some(v) = fx_slider(ui, (target, name), value, range, suffix) {
+            cmds.push(format!("{cmd} {target} {}", v.round()));
+        }
+        ui.add_space(6.0);
+    }
+    if filter_header(ui, "Desplazamiento", fx, "desplazar", fx.scroll != [0.0; 2], target, cmds) {
+        cmds.push(format!("desplazar {target} 0 0"));
+    }
+    ui.horizontal(|ui| {
+        let mut v = fx.scroll;
+        let mut send = false;
+        for (i, name) in [(0, "X"), (1, "Y")] {
+            muted(ui, name);
+            let r = ui.add(egui::DragValue::new(&mut v[i]).range(-5000.0..=5000.0).suffix(" px/s"));
+            send |= r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus());
+        }
+        if send && v != fx.scroll {
+            cmds.push(format!("desplazar {target} {} {}", v[0], v[1]));
+        }
+    });
+    ui.label(RichText::new("La imagen se mueve sin parar y se repite (fondos, marquesinas).").small().color(nebula::muted()));
+    ui.add_space(6.0);
+    if filter_header(ui, "LUT", fx, "lut", fx.lut.is_some(), target, cmds) {
+        cmds.push(format!("lut {target} no"));
+    }
+    ui.horizontal(|ui| {
+        let amount = fx.lut.as_ref().map_or(100.0, |l| pct(l.amount));
+        let shown = fx.lut.as_ref().map_or("Ninguna".into(), |l| std::path::Path::new(&l.path).file_name().map_or(l.path.clone(), |f| f.to_string_lossy().into_owned()));
+        if ui.button("Elegir .cube…").on_hover_text(shown.as_str()).clicked()
+            && let Some(p) = pick_file("LUT\0*.cube\0Todos los archivos\0*.*\0\0")
+        {
+            cmds.push(format!("lut {target} {amount} {p}"));
+        }
+        muted(ui, &shown);
+        if let Some(l) = &fx.lut
+            && let Some(v) = fx_slider(ui, (target, "lut"), amount, 0.0..=100.0, " %")
+        {
+            cmds.push(format!("lut {target} {} {}", v.round(), l.path));
+        }
+    });
+    ui.add_space(6.0);
+    if filter_header(ui, "Máscara de imagen", fx, "mascara", fx.mask.is_some(), target, cmds) {
+        cmds.push(format!("mascara {target} no"));
+    }
+    ui.horizontal(|ui| {
+        let luma = fx.mask.as_ref().is_some_and(|m| m.luma);
+        let how = if luma { "luminancia" } else { "alfa" };
+        let shown = fx.mask.as_ref().map_or("Ninguna".into(), |m| std::path::Path::new(&m.path).file_name().map_or(m.path.clone(), |f| f.to_string_lossy().into_owned()));
+        if ui.button("Elegir imagen…").on_hover_text(shown.as_str()).clicked()
+            && let Some(p) = pick_file("Imágenes\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0Todos los archivos\0*.*\0\0")
+        {
+            cmds.push(format!("mascara {target} {how} {p}"));
+        }
+        muted(ui, &shown);
+        if let Some(m) = &fx.mask {
+            egui::ComboBox::from_id_salt("mascara-modo").selected_text(if luma { "Por luminancia" } else { "Por transparencia" }).show_ui(ui, |ui| {
+                for (on, name, word) in [(false, "Por transparencia", "alfa"), (true, "Por luminancia", "luminancia")] {
+                    if ui.selectable_label(on == luma, name).clicked() && on != luma {
+                        cmds.push(format!("mascara {target} {word} {}", m.path));
+                    }
+                }
+            });
+        }
+    });
+    ui.label(RichText::new("Se estira a la capa: lo transparente (o lo negro) de la imagen recorta la fuente.").small().color(nebula::muted()));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        heading(ui, "Fusión");
+        let names = ["Normal", "Sumar", "Multiplicar", "Trama", "Restar", "Aclarar", "Oscurecer"];
+        let now = msa_core::BlendMode::ALL.iter().position(|m| *m == fx.blend).unwrap_or(0);
+        egui::ComboBox::from_id_salt("fusion").selected_text(names[now]).show_ui(ui, |ui| {
+            for (i, m) in msa_core::BlendMode::ALL.into_iter().enumerate() {
+                if ui.selectable_label(i == now, names[i]).clicked() && i != now {
+                    cmds.push(format!("fusion {target} {}", m.name()));
+                }
+            }
+        });
+    });
 }
 
 const MENU_PROPS: u8 = 1;
@@ -1467,7 +1922,7 @@ impl Edit {
             self.sel = resp.interact_pointer_pos().and_then(|p| top_at(self, p)).map(|li| (lane, li));
         }
         resp.context_menu(|ui| match self.sel.filter(|(l, _)| *l == lane).and_then(|(_, li)| boxes.get(li).map(|b| (li, b))) {
-            Some((li, b)) => match layer_menu(ui, (scene, canvas), size, li, b, boxes.len(), cmds) {
+            Some((li, b)) => match layer_menu(ui, (scene, canvas), size, (li, boxes.len()), b, self.clip.clone().as_ref(), cmds) {
                 MENU_PROPS => self.props_open = true,
                 MENU_COPY => self.clip = Some((scene.to_string(), canvas.to_string(), li)),
                 _ => {}
@@ -1536,6 +1991,38 @@ impl Edit {
             self.name.clear();
             ui.close();
         }
+        if ui.add_enabled(!name.is_empty(), egui::Button::new("Guardar como plantilla")).on_hover_text("Con ese nombre; luego «+» › Nueva desde plantilla").clicked() {
+            cmds.push(format!("escena-plantilla {sc} {name}"));
+            self.name.clear();
+            ui.close();
+        }
+        ui.separator();
+        // Mover a carpeta… (ESC-05): una que ya existe o una nueva escrita aquí
+        let current = s.scene_folders.get(i).cloned().flatten();
+        ui.menu_button("Mover a carpeta…", |ui| {
+            let mut folders: Vec<&String> = s.scene_folders.iter().flatten().collect();
+            folders.sort();
+            folders.dedup();
+            for f in folders.into_iter().filter(|f| current.as_ref() != Some(*f)) {
+                if ui.button(f).clicked() {
+                    cmds.push(format!("escena-carpeta {sc} {f}"));
+                    ui.close();
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.folder_name).hint_text("carpeta nueva").desired_width(130.0));
+                let f = self.folder_name.trim().to_string();
+                if ui.add_enabled(!f.is_empty(), egui::Button::new("Mover")).clicked() {
+                    cmds.push(format!("escena-carpeta {sc} {f}"));
+                    self.folder_name.clear();
+                    ui.close();
+                }
+            });
+            if current.is_some() && ui.button("Sacar de la carpeta").clicked() {
+                cmds.push(format!("escena-carpeta {sc}"));
+                ui.close();
+            }
+        });
         ui.separator();
         if ui.add_enabled(i > 0, egui::Button::new("Subir")).clicked() {
             cmds.push(format!("escena-mover {sc} arriba"));
@@ -1544,9 +2031,94 @@ impl Edit {
             cmds.push(format!("escena-mover {sc} abajo"));
         }
         ui.separator();
+        // ESC-07: transición propia al entrar en esta escena (sin archivo, el stinger o el luma usan el de la general)
+        ui.menu_button("Transición de entrada…", |ui| {
+            let own = s.scene_transitions.iter().find(|(id, _)| id == sc).and_then(|(_, t)| t.as_ref());
+            if ui.selectable_label(own.is_none(), format!("General ({})", s.transition.label())).clicked() && own.is_some() {
+                cmds.push(format!("escena-transicion {sc} general"));
+            }
+            for k in msa_core::TransitionKind::ALL {
+                let ms = match (own, k) {
+                    (_, msa_core::TransitionKind::Stinger) => 0,
+                    (Some(t), _) if t.ms > 0 => t.ms,
+                    _ => s.transition.ms.max(300),
+                };
+                if ui.selectable_label(own.is_some_and(|t| t.kind == k), capitalize(k.name())).clicked() {
+                    cmds.push(format!("escena-transicion {sc} {} {ms}", k.name()));
+                }
+            }
+            if let Some(t) = own.filter(|t| !matches!(t.kind, msa_core::TransitionKind::Cut | msa_core::TransitionKind::Stinger)) {
+                ui.separator();
+                for ms in [150, 300, 500, 800, 1000] {
+                    if ui.selectable_label(t.ms == ms, format!("{ms} ms")).clicked() {
+                        cmds.push(format!("escena-transicion {sc} {} {ms}", t.kind.name()));
+                    }
+                }
+            }
+        });
+        ui.separator();
         if ui.add_enabled(s.scenes.len() > 1, egui::Button::new(RichText::new("Borrar escena").color(nebula::PINK))).on_hover_text("Deshacer la recupera").clicked() {
             cmds.push(format!("escena-borrar {sc}"));
             ui.close();
+        }
+    }
+
+    /// Archivo, punto de corte y suavizado de la transición general, y la transición de cada lienzo (TRA-10).
+    fn transition_params(&mut self, ui: &mut egui::Ui, s: &Shared, cmds: &mut Vec<String>) {
+        use msa_core::TransitionKind as K;
+        let tr = &s.transition;
+        if tr.kind.uses_file() {
+            ui.horizontal(|ui| {
+                let name = std::path::Path::new(&tr.file).file_name().map_or("sin archivo".into(), |f| f.to_string_lossy().to_string());
+                ui.label(RichText::new(name).small().color(if tr.file.is_empty() { nebula::PINK } else { nebula::muted() })).on_hover_text(&tr.file);
+                let filter = if tr.kind == K::Stinger {
+                    "Vídeo\0*.mp4;*.mov;*.mkv;*.webm;*.avi;*.wmv\0Todos los archivos\0*.*\0\0"
+                } else {
+                    "Imágenes en escala de grises\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0Todos los archivos\0*.*\0\0"
+                };
+                if ui.button(if tr.kind == K::Stinger { "Elegir vídeo…" } else { "Elegir imagen…" }).clicked()
+                    && let Some(p) = pick_file(filter)
+                {
+                    cmds.push(format!("transicion-archivo {p}"));
+                }
+            });
+            if self.trans_extra.is_none_or(|t| t.2.elapsed() > Duration::from_millis(600)) {
+                self.trans_extra = Some((tr.cut_ms, (tr.softness * 100.0).round() as u32, Instant::now() - Duration::from_secs(1)));
+            }
+            let x = self.trans_extra.as_mut().unwrap();
+            let r = if tr.kind == K::Stinger {
+                ui.add(Slider::new(&mut x.0, 0..=5000).step_by(10.0).suffix(" ms").text("punto de corte"))
+                    .on_hover_text("Momento del vídeo en que se cambia de escena por debajo (cuando lo tapa todo)")
+            } else {
+                ui.add(Slider::new(&mut x.1, 0..=100).suffix(" %").text("suavizado")).on_hover_text("Borde del barrido: 0 = duro")
+            };
+            if r.changed() || r.dragged() {
+                x.2 = Instant::now();
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                cmds.push(if tr.kind == K::Stinger { format!("transicion-punto {}", x.0) } else { format!("transicion-suavizado {}", x.1) });
+            }
+            if tr.kind == K::Stinger {
+                ui.label(RichText::new("Dura lo que el vídeo. MP4/MOV de Windows no traen transparencia: el vídeo tapa la escena entera.").small().color(nebula::muted()));
+            }
+        }
+        // el primer lienzo usa siempre la general; los demás pueden tener otra (p. ej. un corte en el vertical)
+        for (id, own) in s.canvas_transitions.iter().skip(1) {
+            ui.horizontal(|ui| {
+                ui.label(format!("Lienzo {id}:"));
+                let shown = own.as_ref().map_or("Igual que la general".into(), |t| t.label());
+                egui::ComboBox::from_id_salt(("transicion-lienzo", id)).selected_text(shown).width(170.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(own.is_none(), "Igual que la general").clicked() && own.is_some() {
+                        cmds.push(format!("transicion-lienzo {id} general"));
+                    }
+                    for k in K::ALL {
+                        let ms = if k == K::Stinger { 0 } else { tr.ms.max(300) };
+                        if ui.selectable_label(own.as_ref().is_some_and(|t| t.kind == k), capitalize(k.name())).clicked() {
+                            cmds.push(format!("transicion-lienzo {id} {} {ms}", k.name()));
+                        }
+                    }
+                });
+            });
         }
     }
 
@@ -1663,16 +2235,87 @@ impl Edit {
                 heading(ui, "Imagen");
                 file_row(ui, path, "Imágenes\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0Todos los archivos\0*.*\0\0", "imagen", cmds);
             }
-            Visual::Media { path, .. } => {
-                heading(ui, "Archivo");
-                file_row(ui, path, "Vídeo y audio\0*.mp4;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma\0Todos los archivos\0*.*\0\0", "video", cmds);
-            }
-            Visual::Text { text, .. } => {
-                heading(ui, "Texto");
-                let r = ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(f32::INFINITY));
-                if r.lost_focus() && !f.value.trim().is_empty() && f.value.trim() != text {
-                    cmds.push(format!("capa-cambiar {target} texto {}", f.value.trim()));
+            Visual::Media { path, more, shuffle, .. } => {
+                const FILTER: &str = "Vídeo y audio\0*.mp4;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma\0Todos los archivos\0*.*\0\0";
+                if more.is_empty() {
+                    heading(ui, "Archivo");
+                    file_row(ui, path, FILTER, "video", cmds);
+                } else {
+                    // FUE-13: la lista entera; quitar uno o añadir más rehace la lista (con deshacer)
+                    heading(ui, "Lista de reproducción");
+                    let all: Vec<&String> = std::iter::once(path).chain(more).collect();
+                    let mut remove = None;
+                    for (i, p) in all.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let name = std::path::Path::new(p.as_str()).file_name().map_or(p.to_string(), |f| f.to_string_lossy().into_owned());
+                            ui.label(RichText::new(format!("{}. {name}", i + 1)).color(nebula::text())).on_hover_text(p.as_str());
+                            if ui.small_button("Quitar").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        let rest: Vec<&str> = all.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.as_str()).collect();
+                        cmds.push(format!("capa-cambiar {target} video {}", rest.join("|")));
+                    }
                 }
+                ui.horizontal(|ui| {
+                    if ui.button("Añadir a la lista…").clicked()
+                        && let Some(p) = pick_file(FILTER)
+                    {
+                        let all: Vec<&str> = std::iter::once(path).chain(more).map(String::as_str).chain([p.as_str()]).collect();
+                        cmds.push(format!("capa-cambiar {target} video {}", all.join("|")));
+                    }
+                    let mut sh = *shuffle;
+                    if !more.is_empty() && ui.checkbox(&mut sh, "Aleatorio").changed() {
+                        cmds.push(format!("capa-aleatorio {target} {}", if sh { "si" } else { "no" }));
+                    }
+                });
+            }
+            Visual::Text { text, file, .. } => {
+                heading(ui, "Texto");
+                let mut from_file = file.is_some();
+                if ui.checkbox(&mut from_file, "Leer de un archivo").on_hover_text("Un .txt que escribe otro programa (la canción que suena…): se vuelve a leer en cuanto cambia").changed() {
+                    if from_file {
+                        if let Some(p) = pick_file("Texto\0*.txt\0Todos los archivos\0*.*\0\0") {
+                            cmds.push(format!("capa-cambiar {target} texto-archivo {p}"));
+                        }
+                    } else {
+                        cmds.push(format!("capa-cambiar {target} texto {}", if text.trim().is_empty() { "Texto" } else { text.trim() }));
+                    }
+                }
+                match file {
+                    Some(p) => file_row(ui, p, "Texto\0*.txt\0Todos los archivos\0*.*\0\0", "texto-archivo", cmds),
+                    None => {
+                        let r = ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(f32::INFINITY));
+                        if r.lost_focus() && !f.value.trim().is_empty() && f.value.trim() != text {
+                            cmds.push(format!("capa-cambiar {target} texto {}", f.value.trim()));
+                        }
+                    }
+                }
+                ui.label(RichText::new("Variables: {hora} {fecha} {tiempo_directo} {tiempo_grabacion} {cuenta_atras:21:30} {contador:nombre} {fps} {escena}. Un contador se cambia con el comando «contador nombre +1» (asígnalo a un atajo).").small().color(nebula::muted()));
+            }
+            Visual::Slideshow { paths, seconds, shuffle, fade } => {
+                heading(ui, "Presentación");
+                let mut list = paths.clone();
+                slide_list_ui(ui, &mut list);
+                let mut secs = *seconds;
+                ui.horizontal(|ui| {
+                    ui.label("Cada imagen");
+                    ui.add(egui::DragValue::new(&mut secs).range(1..=3600).suffix(" s"));
+                });
+                if (list != *paths || secs != *seconds) && !list.is_empty() {
+                    cmds.push(format!("capa-cambiar {target} pase {secs} {}", list.join("|")));
+                }
+                ui.horizontal(|ui| {
+                    let (mut sh, mut fa) = (*shuffle, *fade);
+                    if ui.checkbox(&mut sh, "Orden aleatorio").changed() {
+                        cmds.push(format!("capa-aleatorio {target} {}", if sh { "si" } else { "no" }));
+                    }
+                    if ui.checkbox(&mut fa, "Fundido").changed() {
+                        cmds.push(format!("capa-fundido {target} {}", if fa { "si" } else { "no" }));
+                    }
+                });
             }
             Visual::Color { color } => {
                 heading(ui, "Color");
@@ -1750,6 +2393,14 @@ impl Edit {
                     if ui.add(egui::Button::new("Reiniciar").min_size(egui::vec2(86.0, 26.0))).clicked() {
                         cmds.push(format!("video {target} reiniciar"));
                     }
+                    if matches!(&b.source, msa_core::Visual::Media { more, .. } if !more.is_empty()) {
+                        if ui.button("Anterior").clicked() {
+                            cmds.push(format!("video {target} anterior"));
+                        }
+                        if ui.button("Siguiente").clicked() {
+                            cmds.push(format!("video {target} siguiente"));
+                        }
+                    }
                 });
                 if dur == 0.0 {
                     ui.label(RichText::new(format!("{} · la barra aparece al acabar la primera vuelta (el archivo no dice cuánto dura)", clock(pos))).small().color(nebula::muted()));
@@ -1773,7 +2424,8 @@ impl Edit {
                 }); }
             }
             let mut rep = repeat;
-            if ui.checkbox(&mut rep, "Repetir al acabar").changed() {
+            let multi = matches!(&b.source, msa_core::Visual::Media { more, .. } if !more.is_empty());
+            if ui.checkbox(&mut rep, if multi { "Repetir la lista al acabar" } else { "Repetir al acabar" }).changed() {
                 cmds.push(format!("capa-repetir {target} {}", if rep { "si" } else { "no" }));
             }
         }
@@ -1821,6 +2473,18 @@ impl Edit {
                 cmds.push(format!("capa {scene} {canvas} {li} {} {} {} {}", (cw - r[2]) / 2, (ch - r[3]) / 2, r[2], r[3]));
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ajuste").color(nebula::muted())).on_hover_text("Cómo ocupa la fuente su recuadro");
+            let now = if b.fill { 2 } else if b.stretch { 1 } else { 0 };
+            let names = ["Encajar", "Estirar", "Rellenar recortando"];
+            egui::ComboBox::from_id_salt("ajuste").selected_text(names[now]).show_ui(ui, |ui| {
+                for (i, (name, word)) in names.iter().zip(["encajar", "estirar", "rellenar"]).enumerate() {
+                    if ui.selectable_label(i == now, *name).clicked() && i != now {
+                        cmds.push(format!("ajuste {scene} {canvas} {li} {word}"));
+                    }
+                }
+            });
+        });
         ui.add_space(6.0);
         heading(ui, "Recorte");
         send_crop |= pair(ui, "rec", [("Izq.", 0), ("Der.", 2), ("Arriba", 1), ("Abajo", 3)], &mut |ui, i| {
@@ -1840,15 +2504,11 @@ impl Edit {
             ui.end_row();
         });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            heading(ui, "Color");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(b.color.is_some(), egui::Button::new("Restablecer").small()).clicked() {
-                    cmds.push(format!("color-capa {scene} {canvas} {li} no"));
-                    p.7 = [0.0, 100.0, 100.0, 100.0];
-                }
-            });
-        });
+        let target = format!("{scene} {canvas} {li}");
+        if filter_header(ui, "Color", &b.fx, "color", b.color.is_some(), &target, cmds) {
+            cmds.push(format!("color-capa {target} no"));
+            p.7 = [0.0, 100.0, 100.0, 100.0];
+        }
         egui::Grid::new("color").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             for (name, i, range) in [("Brillo", 0, -100.0..=100.0), ("Contraste", 1, 0.0..=200.0), ("Saturación", 2, 0.0..=200.0), ("Gamma", 3, 10.0..=300.0)] {
                 ui.label(RichText::new(name).color(nebula::muted()));
@@ -1858,7 +2518,9 @@ impl Edit {
             }
         });
         ui.add_space(6.0);
-        heading(ui, "Pantalla verde");
+        if filter_header(ui, "Pantalla verde", &b.fx, "croma", b.key.is_some(), &target, cmds) {
+            cmds.push(format!("croma {target} no"));
+        }
         let key_cmd = |color: &str, v: [f32; 3]| format!("croma {scene} {canvas} {li} {color} {} {} {}", v[0].round(), v[1].round(), v[2].round());
         let mut on = b.key.is_some();
         ui.horizontal(|ui| {
@@ -1893,7 +2555,10 @@ impl Edit {
             }
         }
         ui.add_space(6.0);
-        heading(ui, "Bordes y marco");
+        if filter_header(ui, "Bordes y marco", &b.fx, "marco", b.frame.is_some(), &target, cmds) {
+            cmds.push(format!("marco {target} no"));
+            p.9 = [0.0; 2];
+        }
         let frame_color = b.frame.as_ref().map_or("#7C6CF2", |f| f.2.as_str());
         let frame_cmd = |v: [f32; 2], color: &str| {
             if v.map(f32::round) == [0.0, 0.0] { format!("marco {scene} {canvas} {li} no") } else { format!("marco {scene} {canvas} {li} {} {} {color}", v[0].round(), v[1].round()) }
@@ -1920,6 +2585,7 @@ impl Edit {
         if send_frame && b.frame.as_ref().map_or([0.0; 2], |f| [f.0, f.1]).map(f32::round) != p.9.map(f32::round) {
             cmds.push(frame_cmd(p.9, frame_color));
         }
+        fx_ui(ui, b, &target, cmds);
         if send_rect && p.2 != b.rect {
             cmds.push(format!("capa {scene} {canvas} {li} {} {} {} {}", p.2[0], p.2[1], p.2[2], p.2[3]));
         }
@@ -1956,12 +2622,22 @@ impl Edit {
             }
         });
         // `layer_name` llama «webcam» a toda capa de cámara
-        if b.name == "webcam" {
+        if let msa_core::Visual::Webcam { device, .. } = &b.source {
             ui.add_space(6.0);
             heading(ui, "Cámara");
-            match &s.camera {
+            let target = format!("{scene} {canvas} {li}");
+            match s.cameras.iter().find(|(d, _)| d == device).map(|(_, c)| c) {
                 None => {
                     ui.label(RichText::new("Abriendo la cámara…").color(nebula::muted()));
+                    // si no abre (otra app la tiene, o ya no está), se puede elegir otra
+                    let list = self.camera_list();
+                    egui::ComboBox::from_id_salt("cam-dev-otra").selected_text(device.as_deref().unwrap_or("La primera")).width(190.0).show_ui(ui, |ui| {
+                        for c in &list {
+                            if ui.selectable_label(device.as_ref() == Some(c), c).clicked() && device.as_ref() != Some(c) {
+                                cmds.push(format!("capa-cambiar {target} webcam {c}"));
+                            }
+                        }
+                    });
                 }
                 Some((name, (w, h), fps, modes, cameras)) => {
                     let mode_cmd = |m: Option<(u32, u32, u32)>| m.map_or("auto".to_string(), |(w, h, f)| format!("{w}x{h}@{f}"));
@@ -1970,9 +2646,9 @@ impl Edit {
                         ui.label(RichText::new("Dispositivo").color(nebula::muted()));
                         egui::ComboBox::from_id_salt("cam-dev").selected_text(name.as_str()).width(190.0).show_ui(ui, |ui| {
                             for c in cameras {
-                                // otra cámara: con su modo automático (los modos son de cada una)
+                                // otra cámara solo para esta capa: con su modo automático (los modos son de cada una)
                                 if ui.selectable_label(c == name, c).clicked() && c != name {
-                                    cmds.push(format!("capa-camara auto {c}"));
+                                    cmds.push(format!("capa-cambiar {target} webcam {c}"));
                                 }
                             }
                         });
@@ -1990,7 +2666,7 @@ impl Edit {
                         });
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Hay una sola cámara abierta a la vez: el cambio vale para todas sus capas.").small().color(nebula::muted()));
+                    ui.label(RichText::new("Cada dispositivo se abre una vez: la resolución vale para todas las capas de esta cámara.").small().color(nebula::muted()));
                 }
             }
         }
@@ -2085,6 +2761,11 @@ impl Viewer<'_> {
                         let (area, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                         ui.painter().image(t.id(), area, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                         areas.push((i, area));
+                        if self.edit.safe_areas
+                            && let Some((size, _)) = s.canvases.get(i)
+                        {
+                            safe_area_overlay(ui.painter(), area, *size);
+                        }
                         if !dragging && s.canvases.get(i).is_some_and(|c| c.1.is_empty()) {
                             ui.painter().text(area.center() - egui::vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, "Escena vacía", egui::FontId::proportional(18.0), nebula::text().gamma_multiply(0.8));
                             // en el lienzo vertical (estrecho) el texto parte en varias líneas
@@ -2193,11 +2874,35 @@ impl Viewer<'_> {
                     e.name.clear();
                     ui.close();
                 }
+                if !s.templates.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Nueva desde plantilla (con ese nombre o el suyo)").small().color(nebula::muted()));
+                    for t in &s.templates {
+                        if ui.button(t).clicked() {
+                            let base = if name.is_empty() { t.clone() } else { name.clone() };
+                            let id = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !s.scenes.contains(n)).unwrap();
+                            cmds.push(format!("escena-desde-plantilla {t} {id}"));
+                            e.name.clear();
+                            ui.close();
+                        }
+                    }
+                }
             });
         });
         egui::ScrollArea::vertical().id_salt("escenas").auto_shrink([false; 2]).show(ui, |ui| {
             let typed = e.name.trim().replace(char::is_whitespace, "-");
-            for (i, sc) in s.scenes.iter().enumerate() {
+            // sueltas arriba y luego cada carpeta plegable, en el orden de la primera escena de cada una (ESC-05)
+            let mut groups: Vec<(Option<&String>, Vec<usize>)> = Vec::new();
+            for i in 0..s.scenes.len() {
+                let f = s.scene_folders.get(i).and_then(Option::as_ref);
+                match groups.iter_mut().find(|g| g.0 == f) {
+                    Some(g) => g.1.push(i),
+                    None => groups.push((f, vec![i])),
+                }
+            }
+            groups.sort_by_key(|g| g.0.is_some());
+            let mut scene_row = |ui: &mut egui::Ui, i: usize| {
+                let sc = &s.scenes[i];
                 let on = *sc == active;
                 let on_air = e.studio && *sc == s.scene;
                 let resp = row(ui, 28.0, on, egui::Sense::click(), |ui| {
@@ -2221,6 +2926,14 @@ impl Viewer<'_> {
                     }
                 }
                 resp.context_menu(|ui| e.scene_menu(ui, sc, i, s, &typed, cmds));
+            };
+            for (folder, idx) in groups {
+                match folder {
+                    None => idx.into_iter().for_each(|i| scene_row(ui, i)),
+                    Some(f) => {
+                        egui::CollapsingHeader::new(RichText::new(f).color(nebula::muted())).id_salt(("carpeta", f)).default_open(true).show(ui, |ui| idx.into_iter().for_each(|i| scene_row(ui, i)));
+                    }
+                }
             }
         });
     }
@@ -2270,6 +2983,18 @@ impl Viewer<'_> {
                         ui.close();
                     }
                 }
+                // atajos del chat en pantalla (CHA-15): una capa web con la página del servidor local ya puesta
+                if s.chat_port != 0 {
+                    ui.separator();
+                    for (label, page) in [("Chat en pantalla", "chat"), ("Mensaje destacado", "destacado")] {
+                        if ui.button(label).clicked() {
+                            e.web_url = format!("http://127.0.0.1:{}/{page}", s.chat_port);
+                            e.add_kind = Some(SrcKind::Web);
+                            e.add_to = lane;
+                            ui.close();
+                        }
+                    }
+                }
             });
         });
         // un lienzo u otro: cada uno tiene sus fuentes
@@ -2313,7 +3038,7 @@ impl Viewer<'_> {
                     e.row_drag = Some((lane, li));
                 }
                 released |= resp.drag_stopped();
-                resp.context_menu(|ui| match layer_menu(ui, (scene, canvas), *size, li, b, boxes.len(), cmds) {
+                resp.context_menu(|ui| match layer_menu(ui, (scene, canvas), *size, (li, boxes.len()), b, e.clip.clone().as_ref(), cmds) {
                     MENU_PROPS => e.props_open = true,
                     MENU_COPY => e.clip = Some((scene.clone(), canvas.clone(), li)),
                     _ => {}
@@ -2372,7 +3097,7 @@ impl Viewer<'_> {
         let peaks: Vec<f32> = s.audio.iter().map(|a| peak(&a.id, if a.muted { 0.0 } else { a.level })).collect();
         let master_peak = peak("·máster", s.master);
         egui::ScrollArea::vertical().id_salt("mezclador").auto_shrink([false; 2]).show(ui, |ui| {
-            for (a, pk) in s.audio.iter().zip(peaks) {
+            for (a, pk) in s.audio.iter().zip(peaks).filter(|(a, _)| !a.hidden) {
                 let entry = self.vols.entry(a.id.clone()).or_insert((a.volume * 100.0, None));
                 // el motor tarda ~100 ms en reflejar un cambio: mientras, se muestra el valor propio
                 if entry.1.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
@@ -2383,8 +3108,14 @@ impl Viewer<'_> {
                     ui.label(RichText::new(capitalize(&a.id)).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let gear = icon_button(ui, Icon::Gear, nebula::muted(), "Balance, mono, escuchar y retraso");
-                        egui::Popup::menu(&gear).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_menu(ui, a, &mut e.aux, cmds));
+                        egui::Popup::menu(&gear).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_menu(ui, s, a, &mut e.aux, cmds));
                         ui.label(RichText::new(db).small().monospace().color(nebula::muted()));
+                        if let Some(v) = a.scene_volume {
+                            tag(ui, &format!("{:.0} % en esta escena", v * 100.0), true);
+                        }
+                        if a.solo {
+                            tag(ui, "Solo", true);
+                        }
                     });
                 });
                 ui.label(RichText::new(&a.name).small().color(nebula::muted()));
@@ -2405,6 +3136,11 @@ impl Viewer<'_> {
                     }
                 });
                 ui.add_space(10.0);
+            }
+            let hidden = s.audio.iter().filter(|a| a.hidden).count();
+            if hidden > 0 {
+                ui.label(RichText::new(format!("{hidden} oculta{} · se muestran en Ajustes › Audio", if hidden == 1 { "" } else { "s" })).small().color(nebula::muted()));
+                ui.add_space(6.0);
             }
             ui.label(RichText::new("Salida (máster)").small().color(nebula::muted()));
             hmeter(ui, s.master, master_peak);
@@ -2441,6 +3177,41 @@ impl Viewer<'_> {
             });
         });
         let live = s.dests.iter().any(|d| d.3 && d.2);
+        // MUL-20: grupos de destinos encendidos («Solo Twitch», «Todo»)
+        ui.horizontal(|ui| {
+            let r = egui::ComboBox::from_id_salt("grupos").selected_text("Grupo").width(80.0).show_ui(ui, |ui| {
+                if s.dest_groups.is_empty() {
+                    ui.label(RichText::new("Aún no hay grupos").small().color(nebula::muted()));
+                }
+                for (name, on) in &s.dest_groups {
+                    if ui.selectable_label(false, name).on_hover_text(if on.is_empty() { "Ninguno".to_string() } else { on.join(", ") }).clicked() {
+                        cmds.push(format!("grupo-destinos cargar {name}"));
+                        e.off_dests = s.dests.iter().filter(|d| d.3 && !on.contains(&d.0)).map(|d| d.0.clone()).collect();
+                        // en directo se inician los que entran y se paran los que salen, como con el interruptor
+                        if live {
+                            for d in s.dests.iter().filter(|d| d.3) {
+                                match (on.contains(&d.0), d.2) {
+                                    (true, false) if !s.keyless.contains(&d.0) => cmds.push(format!("iniciar {}", d.0)),
+                                    (false, true) => cmds.push(format!("parar {}", d.0)),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            r.response.on_hover_text("Cargar un grupo: enciende sus destinos y apaga los demás (Deshacer lo revierte)");
+            ui.add(egui::TextEdit::singleline(&mut e.group_name).hint_text("nombre").desired_width(90.0));
+            let name = e.group_name.trim().to_string();
+            if ui.add_enabled(!name.is_empty(), egui::Button::new("Guardar").small()).on_hover_text("Guarda los destinos encendidos ahora con ese nombre").clicked() {
+                cmds.push(format!("grupo-destinos guardar {name}"));
+                e.group_name.clear();
+            }
+            if s.dest_groups.iter().any(|g| g.0 == name) && ui.small_button("Borrar").clicked() {
+                cmds.push(format!("grupo-destinos borrar {name}"));
+                e.group_name.clear();
+            }
+        });
         egui::ScrollArea::vertical().id_salt("destinos").auto_shrink([false; 2]).show(ui, |ui| {
             for (id, line, on, ..) in s.dests.iter().filter(|d| d.3) {
                 let keyless = s.keyless.contains(id);
@@ -2459,7 +3230,7 @@ impl Viewer<'_> {
                             }
                         });
                         let (text, c) = if !s.config_dests.iter().any(|c| &c.0 == id) {
-                            ("Quitado · desaparece al reabrir".to_string(), nebula::PINK)
+                            ("Quitado".to_string(), nebula::PINK)
                         } else if keyless && !*on {
                             ("Falta la clave de emisión".to_string(), nebula::YELLOW)
                         } else if s.too_fast.contains(id) && !*on {
@@ -2487,11 +3258,13 @@ impl Viewer<'_> {
                         } else if toggle(ui, enabled, !just_toggled(ui, id)).on_hover_text("Incluir en «Iniciar transmisión»").clicked() {
                             if enabled {
                                 e.off_dests.insert(id.clone());
+                                cmds.push(format!("destino-incluir {id} no"));
                                 if *on {
                                     cmds.push(format!("parar {id}"));
                                 }
                             } else {
                                 e.off_dests.remove(id);
+                                cmds.push(format!("destino-incluir {id} si"));
                                 if live && !*on {
                                     cmds.push(format!("iniciar {id}"));
                                 }
@@ -2507,7 +3280,8 @@ impl Viewer<'_> {
                     e.dest_win = Some(id.clone());
                 }
             }
-            // añadidos o quitados desde que se abrió la app: los destinos se crean al arrancar
+            // recién añadidos: el motor los prepara al momento (con su codificador si hace falta otro); con
+            // destinos de la línea de comandos, al reiniciar el motor
             let added: Vec<&(String, String)> = s.config_dests.iter().filter(|c| !s.dests.iter().any(|d| d.0 == c.0)).collect();
             let removed = s.dests.iter().filter(|d| d.3 && !s.config_dests.iter().any(|c| c.0 == d.0)).count();
             for (id, canvas) in &added {
@@ -2521,7 +3295,7 @@ impl Viewer<'_> {
                                 tag(ui, &capitalize(canvas), true);
                             }
                         });
-                        ui.label(RichText::new("Nuevo · empieza al reabrir la app").small().color(nebula::accent_text()));
+                        ui.label(RichText::new("Nuevo · preparándose (si no aparece, mira el log o «Aplicar ahora»)").small().color(nebula::accent_text()));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, Icon::Gear, nebula::muted(), "Clave y prueba").clicked() {
@@ -2535,11 +3309,9 @@ impl Viewer<'_> {
             }
             if !added.is_empty() || removed > 0 {
                 ui.add_space(4.0);
-                if ui.add_enabled(!live, egui::Button::new("Reabrir ahora para aplicar")).on_disabled_hover_text("Detén antes la transmisión").clicked() {
-                    match reopen() {
-                        Ok(()) => ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
-                        Err(e) => log::warn!("no se pudo reabrir la app: {e}"),
-                    }
+                let busy = s.dests.iter().any(|d| d.2);
+                if ui.add_enabled(!busy, egui::Button::new("Aplicar ahora")).on_hover_text("Reinicia el motor en un segundo, sin cerrar la ventana").on_disabled_hover_text("Detén antes las emisiones y grabaciones").clicked() {
+                    cmds.push("reiniciar-motor".into());
                 }
             }
             // las plataformas que aún no tienes, siempre a la vista, para conectarlas desde aquí
@@ -2576,14 +3348,72 @@ impl Viewer<'_> {
         if live == 0 {
             let b = primary("Iniciar transmisión", nebula::accent()).min_size(egui::vec2(w, 36.0));
             if ui.vertical_centered(|ui| ui.add_enabled(!armed.is_empty() && !just_toggled(ui, "emision"), b)).inner.on_disabled_hover_text("Enciende algún destino").clicked() {
-                cmds.extend(armed.iter().map(|d| format!("iniciar {}", d.0)));
+                let ids: Vec<&str> = armed.iter().map(|d| d.0.as_str()).collect();
+                let warnings = preflight(s, &e.off_dests, &ids);
+                if warnings.is_empty() {
+                    cmds.extend(armed.iter().map(|d| format!("iniciar {}", d.0)));
+                } else {
+                    e.preflight = Some(warnings);
+                }
                 mark_toggled(ui, "emision");
+            }
+            if let Some(warnings) = e.preflight.clone() {
+                let m = egui::Modal::new(egui::Id::unique("comprobacion")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    heading(ui, "Antes de emitir");
+                    for w in &warnings {
+                        ui.label(RichText::new(format!("• {w}")).color(nebula::YELLOW));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(primary("Emitir igualmente", nebula::accent())).clicked() {
+                            cmds.extend(armed.iter().map(|d| format!("iniciar {}", d.0)));
+                            e.preflight = None;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            e.preflight = None;
+                        }
+                    });
+                });
+                if m.should_close() {
+                    e.preflight = None;
+                }
             }
             ui.vertical_centered(|ui| ui.label(RichText::new(format!("Emitirás a {} destino{} a la vez", armed.len(), if armed.len() == 1 { "" } else { "s" })).small().color(nebula::muted())));
         } else {
             if ui.vertical_centered(|ui| ui.add_enabled(!just_toggled(ui, "emision"), primary("Detener transmisión", nebula::LIVE).min_size(egui::vec2(w, 36.0)))).inner.clicked() {
-                cmds.extend(streams.iter().filter(|d| d.2).map(|d| format!("parar {}", d.0)));
+                // con delay pendiente se pregunta (DEL-12): enviar lo que falta o cortar ya
+                if streams.iter().any(|d| d.2 && d.5 > 0) {
+                    e.stop_ask = true;
+                } else {
+                    cmds.extend(streams.iter().filter(|d| d.2).map(|d| format!("parar {}", d.0)));
+                }
                 mark_toggled(ui, "emision");
+            }
+            if e.stop_ask {
+                let longest = streams.iter().filter(|d| d.2).map(|d| d.5).max().unwrap_or(0);
+                let m = egui::Modal::new(egui::Id::unique("parar-con-delay")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    heading(ui, "Detener con delay");
+                    ui.label(format!("Hay emisiones con delay: a los espectadores aún les faltan hasta {longest} s."));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(primary("Enviar lo que falta", nebula::accent())).on_hover_text("Siguen emitiendo hasta acabar lo pendiente").clicked() {
+                            cmds.extend(streams.iter().filter(|d| d.2).map(|d| format!("parar {} enviar", d.0)));
+                            e.stop_ask = false;
+                        }
+                        if ui.button(RichText::new("Cortar ya").color(nebula::PINK)).on_hover_text("Lo pendiente no se emite").clicked() {
+                            cmds.extend(streams.iter().filter(|d| d.2).map(|d| format!("parar {} cortar", d.0)));
+                            e.stop_ask = false;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            e.stop_ask = false;
+                        }
+                    });
+                });
+                if m.should_close() {
+                    e.stop_ask = false;
+                }
             }
             ui.vertical_centered(|ui| ui.label(RichText::new(format!("En directo en {live} de {}", streams.len())).small().color(nebula::PINK)));
         }
@@ -2593,11 +3423,24 @@ impl Viewer<'_> {
         if !recs.is_empty() {
             let recording = recs.iter().any(|d| d.2);
             let text = if recording { "Detener grabación" } else { "Iniciar grabación" };
-            let r = ui.vertical_centered(|ui| ui.add_enabled(!just_toggled(ui, "grabar"), egui::Button::new(text).min_size(egui::vec2(w, 30.0)))).inner;
+            // grabando (no el replay): «Pausar» al lado (GRA-07); `rec_split` son las grabaciones sin el replay
+            let r = if recording && recs.iter().any(|d| d.2 && s.rec_split.iter().any(|r| r.0 == d.0)) {
+                ui.horizontal(|ui| {
+                    let r = ui.add_enabled(!just_toggled(ui, "grabar"), egui::Button::new(text).min_size(egui::vec2(w - 104.0, 30.0)));
+                    let (label, cmd) = if s.rec_paused { ("Reanudar", "reanudar") } else { ("Pausar", "pausar") };
+                    if ui.add(egui::Button::new(label).min_size(egui::vec2(96.0, 30.0))).on_hover_text("En pausa no se escribe nada; al reanudar el archivo sigue sin hueco").clicked() {
+                        cmds.push(cmd.into());
+                    }
+                    r
+                })
+                .inner
+            } else {
+                ui.vertical_centered(|ui| ui.add_enabled(!just_toggled(ui, "grabar"), egui::Button::new(text).min_size(egui::vec2(w, 30.0)))).inner
+            };
             let tw = ui.painter().layout_no_wrap(text.to_string(), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE).size().x;
             let dot = r.rect.center() - egui::vec2(tw / 2.0 + 12.0, 0.0);
             if recording {
-                ui.painter().rect_filled(egui::Rect::from_center_size(dot, egui::vec2(9.0, 9.0)), 1.5, nebula::LIVE);
+                ui.painter().rect_filled(egui::Rect::from_center_size(dot, egui::vec2(9.0, 9.0)), 1.5, if s.rec_paused { nebula::YELLOW } else { nebula::LIVE });
             } else {
                 ui.painter().circle_stroke(dot, 5.0, egui::Stroke::new(1.5, nebula::text()));
             }
@@ -2605,6 +3448,13 @@ impl Viewer<'_> {
                 cmds.extend(recs.iter().filter(|d| d.2 == recording).map(|d| format!("{} {}", if recording { "parar" } else { "iniciar" }, d.0)));
                 mark_toggled(ui, "grabar");
             }
+            if s.rec_paused {
+                ui.vertical_centered(|ui| ui.label(RichText::new("PAUSA").strong().color(nebula::YELLOW)));
+            }
+        }
+        // GRA-15: paradas por falta de disco; se queda a la vista hasta que se vuelva a grabar
+        if let Some(why) = &s.disk_stopped {
+            ui.label(RichText::new(why).small().color(nebula::PINK));
         }
         if s.replay && ui.vertical_centered(|ui| ui.add(egui::Button::new("Guardar replay").min_size(egui::vec2(w, 28.0)))).inner.clicked() {
             cmds.push("guardar".into());
@@ -2631,14 +3481,102 @@ impl Viewer<'_> {
     }
 }
 
+/// Filas de la ventana de un destino (o de una grabación): bitrate adaptativo, prioridad, códec y qué hacer al
+/// pararlo con delay pendiente. Van dentro de una rejilla de dos columnas.
+fn dest_options(ui: &mut egui::Ui, s: &Shared, o: &DestOpts, cmds: &mut Vec<String>) {
+    let id = &o.id;
+    ui.label(RichText::new("Bitrate adaptativo").color(nebula::muted()));
+    let mut on = o.adaptive;
+    if ui.checkbox(&mut on, "Bajar si la red no da abasto").on_hover_text("Si la cola de envío crece o descarta, baja el bitrate un 20 % por escalón (hasta el 40 %) y lo sube poco a poco cuando la red va bien").changed() {
+        cmds.push(format!("destino-opcion {id} adaptativo {}", if on { "si" } else { "no" }));
+    }
+    ui.end_row();
+    ui.label(RichText::new("Prioridad").color(nebula::muted()));
+    egui::ComboBox::from_id_salt(("prioridad", id)).selected_text(o.priority.to_string()).width(60.0).show_ui(ui, |ui| {
+        for p in (0..=msa_core::MAX_PRIORITY).rev() {
+            if ui.selectable_label(o.priority == p, p.to_string()).clicked() && o.priority != p {
+                cmds.push(format!("destino-opcion {id} prioridad {p}"));
+            }
+        }
+    })
+    .response
+    .on_hover_text("0–10. Con el límite de subida, o si falta CPU/GPU, se baja (o se sugiere parar) antes el de menos prioridad");
+    ui.end_row();
+    if o.other_codecs {
+        ui.label(RichText::new("Códec").color(nebula::muted()));
+        egui::ComboBox::from_id_salt(("codec", id)).selected_text(o.codec.label()).width(140.0).show_ui(ui, |ui| {
+            for c in msa_core::VideoCodec::ALL {
+                let have = s.codecs.contains(&c);
+                let r = ui.add_enabled(have, egui::Button::selectable(o.codec == c, c.label())).on_disabled_hover_text("Esta GPU no tiene codificador por hardware de ese códec");
+                if r.clicked() && o.codec != c {
+                    cmds.push(format!("destino-opcion {id} codec {}", c.name()));
+                }
+            }
+        })
+        .response
+        .on_hover_text("HEVC y AV1 dan más calidad por kbps; en emisiones solo YouTube los acepta (Enhanced RTMP)");
+        ui.end_row();
+    }
+    ui.label(RichText::new("Al parar con delay").color(nebula::muted()));
+    egui::ComboBox::from_id_salt(("al-parar", id)).selected_text(if o.cut_on_stop { "Cortar ya" } else { "Enviar lo que falta" }).width(160.0).show_ui(ui, |ui| {
+        for (cut, text) in [(false, "Enviar lo que falta"), (true, "Cortar ya")] {
+            if ui.selectable_label(o.cut_on_stop == cut, text).clicked() && o.cut_on_stop != cut {
+                cmds.push(format!("destino-opcion {id} al-parar {}", if cut { "cortar" } else { "enviar" }));
+            }
+        }
+    });
+    ui.end_row();
+}
+
+/// Lo que conviene revisar antes de emitir a `ids` (destinos encendidos con clave). Vacío: todo en orden.
+fn preflight(s: &Shared, off: &std::collections::BTreeSet<String>, ids: &[&str]) -> Vec<String> {
+    let mut w = Vec::new();
+    let labels: Vec<&str> = s.previews.iter().map(|p| p.0.as_str()).collect();
+    let dest_title = |id: &str| dest_title(id, &labels);
+    for id in s.keyless.iter().filter(|k| !off.contains(*k)) {
+        w.push(format!("{} no tiene clave de emisión: se lo salta", dest_title(id)));
+    }
+    for id in s.too_fast.iter().filter(|k| ids.contains(&k.as_str())) {
+        w.push(format!("{} va a más de 60 FPS y la plataforma lo rechazará (ponle su perfil en Destinos)", dest_title(id)));
+    }
+    // lienzos que se van a emitir con la escena al aire vacía o con todo oculto
+    let lanes: Vec<&str> = s.config_dests.iter().filter(|(d, _)| ids.contains(&d.as_str())).map(|(_, c)| c.as_str()).collect();
+    if s.edit_scene == s.scene {
+        for (i, (label, ..)) in s.previews.iter().enumerate() {
+            if lanes.contains(&label.as_str()) && s.canvases.get(i).is_some_and(|c| c.1.iter().all(|l| l.hidden)) {
+                w.push(format!("La escena «{}» no tiene nada visible en el lienzo {label}", s.scene));
+            }
+        }
+    }
+    if !s.audio.is_empty() && s.audio.iter().all(|a| a.muted || a.volume == 0.0) {
+        w.push("Todo el audio está silenciado".into());
+    }
+    // el motor no llega a sus FPS: emitir lo empeora (baja los FPS del lienzo o la calidad)
+    if s.fps.1 > 0 && s.bar.fps > 0 && s.bar.fps * 10 < s.fps.1 * 9 {
+        w.push(format!("El motor va a {} de {} FPS: el equipo no da abasto", s.bar.fps, s.fps.1));
+    }
+    w
+}
+
 /// Opciones de una fuente de audio (engranaje del mezclador).
-fn audio_menu(ui: &mut egui::Ui, a: &AudioRow, aux: &mut HashMap<String, (f32, u32, Instant)>, cmds: &mut Vec<String>) {
-    ui.set_min_width(240.0);
+fn audio_menu(ui: &mut egui::Ui, s: &Shared, a: &AudioRow, aux: &mut HashMap<String, (f32, u32, Instant)>, cmds: &mut Vec<String>) {
+    ui.set_min_width(260.0);
     let v = aux.entry(a.id.clone()).or_insert((a.balance * 100.0, a.delay_ms, Instant::now() - Duration::from_secs(1)));
     if v.2.elapsed() > Duration::from_millis(600) {
         (v.0, v.1) = (a.balance * 100.0, a.delay_ms);
     }
-    ui.label(RichText::new(capitalize(&a.id)).strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(capitalize(&a.id)).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let at = s.audio.iter().position(|r| r.id == a.id).unwrap_or(0);
+            if at + 1 < s.audio.len() && icon_button(ui, Icon::Down, nebula::muted(), "Bajar en el mezclador").clicked() {
+                cmds.push(format!("fuente-mover {} abajo", a.id));
+            }
+            if at > 0 && icon_button(ui, Icon::Up, nebula::muted(), "Subir en el mezclador").clicked() {
+                cmds.push(format!("fuente-mover {} arriba", a.id));
+            }
+        });
+    });
     egui::Grid::new(("audio", &a.id)).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
         ui.label(RichText::new("Balance").color(nebula::muted()));
         let r = ui.add(Slider::new(&mut v.0, -100.0..=100.0).fixed_decimals(0)).on_hover_text("-100 solo izquierda · 100 solo derecha");
@@ -2667,36 +3605,172 @@ fn audio_menu(ui: &mut egui::Ui, a: &AudioRow, aux: &mut HashMap<String, (f32, u
     if ui.checkbox(&mut mon, "Escuchar por mis auriculares").changed() {
         cmds.push(format!("{} {}", if mon { "escuchar" } else { "noescuchar" }, a.id));
     }
-    ui.add_space(6.0);
-    heading(ui, "Filtros");
-    for (name, label, help) in [
-        ("ruido", "Supresión de ruido", "Quita ventilador, teclado y zumbidos (RNNoise); añade 10 ms"),
-        ("puerta", "Puerta de ruido", "Silencia entre frases lo que no llega a -45 dB"),
-        ("compresor", "Compresor", "Iguala el volumen: lo fuerte baja, lo flojo se oye mejor"),
-        ("limitador", "Limitador", "Nunca pasa de -1 dB: un grito no satura"),
-    ] {
-        let mut on = a.filters.iter().any(|f| f.0 == name);
-        if ui.checkbox(&mut on, label).on_hover_text(help).changed() {
-            cmds.push(format!("filtro {} {name} {}", a.id, if on { "si" } else { "no" }));
+    let mut solo = a.solo;
+    if ui.checkbox(&mut solo, "Solo esta por mis auriculares").on_hover_text("Para revisar un canal: la emisión no cambia y no se guarda").changed() {
+        cmds.push(if solo { format!("solo {}", a.id) } else { "solo no".into() });
+    }
+    let mut hidden = a.hidden;
+    if ui.checkbox(&mut hidden, "Ocultar en el mezclador").on_hover_text("Sigue sonando; se ajusta desde Ajustes › Audio").changed() {
+        cmds.push(format!("fuente-ocultar {} {}", a.id, if hidden { "si" } else { "no" }));
+    }
+    // volumen propio mientras la escena en el aire lo esté (MIX-13)
+    let mut own = a.scene_volume.is_some();
+    if ui.checkbox(&mut own, format!("Volumen propio en «{}»", s.scene)).on_hover_text("Sustituye al del mezclador mientras esta escena está en el aire").changed() {
+        cmds.push(if own { format!("volumen-escena {} {} {:.0}", s.scene, a.id, a.volume * 100.0) } else { format!("volumen-escena {} {} quitar", s.scene, a.id) });
+    }
+    if let Some(sv) = a.scene_volume {
+        let sv = sv * 100.0;
+        let g = aux.entry(format!("{}#escena", a.id)).or_insert((sv, 0, Instant::now() - Duration::from_secs(1)));
+        if g.2.elapsed() > Duration::from_millis(600) {
+            g.0 = sv;
         }
-    }
-    // la ganancia se aplica al soltar, para no rehacer la cadena con cada píxel
-    let gain = a.filters.iter().find(|f| f.0 == "ganancia").map_or(0.0, |f| f.1);
-    let key = format!("{}#ganancia", a.id);
-    let g = aux.entry(key).or_insert((gain, 0, Instant::now() - Duration::from_secs(1)));
-    if g.2.elapsed() > Duration::from_millis(600) {
-        g.0 = gain;
-    }
-    ui.horizontal(|ui| {
-        ui.label("Ganancia");
-        let r = ui.add(Slider::new(&mut g.0, -20.0..=20.0).step_by(0.5).suffix(" dB"));
+        let r = ui.add(Slider::new(&mut g.0, 0.0..=200.0).fixed_decimals(0).suffix(" %"));
         if r.changed() || r.dragged() {
             g.2 = Instant::now();
         }
-        if (r.drag_stopped() || (r.changed() && !r.dragged())) && g.0 != gain {
-            cmds.push(if g.0 == 0.0 { format!("filtro {} ganancia no", a.id) } else { format!("filtro {} ganancia {}", a.id, g.0) });
+        if (r.drag_stopped() || (r.changed() && !r.dragged())) && g.0 != sv {
+            cmds.push(format!("volumen-escena {} {} {:.0}", s.scene, a.id, g.0));
         }
+    }
+    ui.add_space(6.0);
+    heading(ui, "Filtros");
+    if a.mic {
+        ui.horizontal_wrapped(|ui| {
+            for (preset, label, help) in [
+                ("voz", "Voz clara", "Ruido, puerta, compresor y limitador"),
+                ("diadema", "Micro de diadema", "Pegado a la boca: menos graves y golpes de aire"),
+                ("condensador", "Micro de condensador", "Coge la habitación: puerta más alta y menos graves"),
+                ("ninguno", "Sin procesar", "Quita todos los filtros"),
+            ] {
+                if ui.small_button(label).on_hover_text(format!("{help} (sustituye la cadena; deshacer la recupera)")).clicked() {
+                    cmds.push(format!("filtros-preset {} {preset}", a.id));
+                }
+            }
+        });
+    }
+    let last = a.filters.len().saturating_sub(1);
+    for (n, f) in a.filters.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let mut on = f.enabled;
+            if ui.checkbox(&mut on, f.filter.title()).on_hover_text(filter_help(&f.filter)).changed() {
+                cmds.push(format!("filtro-activar {} {n} {}", a.id, if on { "si" } else { "no" }));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Trash, nebula::muted(), "Quitar").clicked() {
+                    cmds.push(format!("filtro {} {} no", a.id, f.filter.kind()));
+                }
+                if n < last && icon_button(ui, Icon::Down, nebula::muted(), "Después en la cadena").clicked() {
+                    cmds.push(format!("filtro-mover {} {n} abajo", a.id));
+                }
+                if n > 0 && icon_button(ui, Icon::Up, nebula::muted(), "Antes en la cadena").clicked() {
+                    cmds.push(format!("filtro-mover {} {n} arriba", a.id));
+                }
+            });
+        });
+        ui.indent(("filtro", &a.id, n), |ui| {
+            if let msa_core::Filter::Ducking { source, .. } = &f.filter {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Cuando suena").color(nebula::muted()));
+                    for o in s.audio.iter().filter(|o| o.id != a.id) {
+                        if ui.selectable_label(*source == o.id, capitalize(&o.id)).clicked() && *source != o.id {
+                            cmds.push(format!("filtro-ajustar {} {n} fuente {}", a.id, o.id));
+                        }
+                    }
+                });
+            }
+            for p in f.filter.params() {
+                let key = format!("{}#{n}#{}", a.id, p.name);
+                let g = aux.entry(key).or_insert((p.value, 0, Instant::now() - Duration::from_secs(1)));
+                if g.2.elapsed() > Duration::from_millis(600) {
+                    g.0 = p.value;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(param_label(p.name)).color(nebula::muted()));
+                    let slider = Slider::new(&mut g.0, p.min..=p.max).suffix(format!(" {}", p.unit));
+                    // los tiempos y la relación se ajustan mejor en escala logarítmica; los dB, en lineal
+                    let slider = match p.unit {
+                        "ms" => slider.logarithmic(true).fixed_decimals(0),
+                        ":1" => slider.logarithmic(true).fixed_decimals(1),
+                        _ => slider.step_by(0.5).fixed_decimals(1),
+                    };
+                    let r = ui.add(slider);
+                    if r.changed() || r.dragged() {
+                        g.2 = Instant::now();
+                    }
+                    // se aplica al soltar: un paso de deshacer por gesto y sin rehacer la cadena con cada píxel
+                    if (r.drag_stopped() || (r.changed() && !r.dragged())) && g.0 != p.value {
+                        cmds.push(format!("filtro-ajustar {} {n} {} {}", a.id, p.name, g.0));
+                    }
+                });
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.menu_button("Añadir filtro", |ui| {
+            for k in msa_core::Filter::KINDS {
+                let f = msa_core::Filter::named(k).unwrap();
+                if a.filters.iter().any(|x| x.filter.same_kind(&f)) {
+                    continue;
+                }
+                if ui.button(f.title()).on_hover_text(filter_help(&f)).clicked() {
+                    cmds.push(format!("filtro {} {k} si", a.id));
+                    ui.close();
+                }
+            }
+        });
+        ui.add_enabled_ui(!a.filters.is_empty(), |ui| {
+            ui.menu_button("Copiar a…", |ui| {
+                for o in s.audio.iter().filter(|o| o.id != a.id) {
+                    if ui.button(capitalize(&o.id)).on_hover_text("Sustituye sus filtros por estos (deshacer los recupera)").clicked() {
+                        cmds.push(format!("filtros-copiar {} {}", a.id, o.id));
+                        ui.close();
+                    }
+                }
+            });
+        });
     });
+    let mut raw = a.raw_monitor;
+    if ui
+        .add_enabled(!a.filters.is_empty() || raw, egui::Checkbox::new(&mut raw, "Escuchar sin filtros"))
+        .on_hover_text("Solo en tus auriculares, para comparar: la emisión los lleva igual. Activa «Escuchar» o «Solo» para oírla")
+        .changed()
+    {
+        cmds.push(format!("escuchar-sin-filtros {} {}", a.id, if raw { "si" } else { "no" }));
+    }
+}
+
+fn filter_help(f: &msa_core::Filter) -> &'static str {
+    use msa_core::Filter::*;
+    match f {
+        Gain { .. } => "Sube o baja el nivel antes del volumen",
+        NoiseSuppression => "Quita ventilador, teclado y zumbidos (RNNoise); añade 10 ms",
+        NoiseGate { .. } => "Silencia entre frases lo que no llega al umbral",
+        Compressor { .. } => "Iguala el volumen: lo fuerte baja, lo flojo se oye mejor",
+        Limiter { .. } => "Nunca pasa del umbral: un grito no satura",
+        Expander { .. } => "Una puerta suave: hunde lo que baja del umbral sin cortarlo de golpe",
+        Equalizer { .. } => "Graves (150 Hz), medios (1 kHz) y agudos (6 kHz)",
+        InvertPolarity => "Da la vuelta a la onda: para un micro que se anula con otro",
+        AutoGain { .. } => "Sube o baja poco a poco para que la fuente ronde el objetivo; en silencio no sube",
+        Ducking { .. } => "Baja esta fuente mientras otra (el micro) habla; lo hace el mezclador, sin retraso",
+    }
+}
+
+fn param_label(name: &str) -> &'static str {
+    match name {
+        "db" => "Ganancia",
+        "umbral" => "Umbral",
+        "relacion" => "Relación",
+        "ataque" => "Ataque",
+        "liberacion" => "Liberación",
+        "compensacion" => "Compensación",
+        "graves" => "Graves",
+        "medios" => "Medios",
+        "agudos" => "Agudos",
+        "objetivo" => "Objetivo",
+        "maximo" => "Ganancia máx.",
+        "reduccion" => "Reducción",
+        _ => "Valor",
+    }
 }
 
 /// Modo estudio: la escena preparada sale al aire y la que estaba pasa a la vista previa (como en OBS).
@@ -2710,23 +3784,22 @@ fn transition(s: &Shared, e: &mut Edit, cmds: &mut Vec<String>) {
 
 /// Tipo y duración de la transición entre escenas.
 fn transition_combo(ui: &mut egui::Ui, s: &Shared, width: f32, cmds: &mut Vec<String>) {
-    let (t, kind) = (s.transition_ms, s.transition_kind.as_str());
-    let label = if t == 0 { "Corte".to_string() } else { format!("{} · {t} ms", capitalize(kind)) };
-    egui::ComboBox::from_id_salt("transicion").selected_text(label).width(width).show_ui(ui, |ui| {
-        if ui.selectable_label(t == 0, "Corte").clicked() && t != 0 {
-            cmds.push("transicion 0".into());
-        }
-        for k in msa_core::TransitionKind::ALL.map(|k| k.name()) {
-            if ui.selectable_label(t > 0 && kind == k, capitalize(k)).clicked() {
-                cmds.push(format!("transicion {k}"));
-                if t == 0 {
+    use msa_core::TransitionKind as K;
+    let tr = &s.transition;
+    let t = tr.ms;
+    egui::ComboBox::from_id_salt("transicion").selected_text(tr.label()).width(width).show_ui(ui, |ui| {
+        for k in K::ALL {
+            let on = if k == K::Cut { tr.is_cut() } else { !tr.is_cut() && tr.kind == k };
+            if ui.selectable_label(on, capitalize(k.name())).clicked() && !on {
+                cmds.push(format!("transicion {}", k.name()));
+                if t == 0 && !matches!(k, K::Cut | K::Stinger) {
                     cmds.push("transicion 300".into());
                 }
             }
         }
         ui.separator();
         for ms in [150, 300, 500, 800, 1000] {
-            if ui.add_enabled(t > 0, egui::Button::selectable(t == ms, format!("{ms} ms"))).clicked() && t != ms {
+            if ui.add_enabled(!tr.is_cut() && tr.kind != K::Stinger, egui::Button::selectable(t == ms, format!("{ms} ms"))).clicked() && t != ms {
                 cmds.push(format!("transicion {ms}"));
             }
         }
@@ -2764,39 +3837,80 @@ fn web_link(text: &str) -> Option<String> {
 }
 
 /// Secciones de la ventana de Ajustes.
-const SETTINGS: [&str; 7] = ["General", "Vídeo", "Audio", "Estilo", "Atajos", "Automatizaciones", "Estado y log"];
+const SETTINGS: [&str; 9] = ["General", "Vídeo", "Audio", "Estilo", "Atajos", "Automatizaciones", "Control remoto", "Paneles web", "Estado y log"];
 
 /// Cuándo, en la ventana: texto y la palabra del comando.
-const AUTO_WHEN: [(&str, &str); 6] = [
+const AUTO_WHEN: [(&str, &str); 15] = [
     ("Se abre un programa", "abre"),
     ("Se cierra un programa", "cierra"),
     ("Un programa pasa a primer plano", "activa"),
     ("Empieza el directo", "empieza-directo"),
     ("Termina el directo", "termina-directo"),
     ("Cada cierto tiempo", "cada"),
+    ("Un destino conecta", "conecta"),
+    ("Un destino se cae", "cae"),
+    ("Un destino reintenta conectar", "reconecta"),
+    ("La CPU pasa de un uso", "cpu-alta"),
+    ("La GPU pasa de un uso", "gpu-alta"),
+    ("Los FPS del motor bajan de", "fps-bajo"),
+    ("Empieza una grabación", "empieza-grabacion"),
+    ("Termina una grabación", "termina-grabacion"),
+    ("Se guarda un replay", "replay-guardado"),
 ];
+/// Condiciones del editor: texto y palabra (MAC-06, 07).
+const AUTO_IF: [(&str, &str); 6] = [("Programa abierto", "abierto"), ("Programa en primer plano", "delante"), ("En directo", "en-directo"), ("Grabando", "grabando"), ("Escena actual", "escena"), ("Hora entre", "hora")];
 const AUTO_DO: [&str; 8] = ["Cambiar a la escena", "Silenciar", "Quitar el silencio", "Iniciar destino", "Detener destino", "Guardar replay", "Esperar", "Comando"];
 
 /// Formulario de una automatización: nombre, cuándo (índice en AUTO_WHEN, programa, minutos) y acciones
 /// (índice en AUTO_DO, valor, segundos).
+/// `app` vale también para el destino; `minutes`, `percent` y `secs` para cada, uso y FPS. `cond`: la condición
+/// en texto («en-directo y no escena pausa»); `add_if`: la que se está preparando (tipo, valor, «no», unir con «o»).
 #[derive(Default)]
 struct AutoForm {
     name: String,
     when: usize,
     app: String,
     minutes: u32,
+    percent: u32,
+    secs: u32,
     actions: Vec<(usize, String, u32)>,
+    cond: String,
+    add_if: (usize, String, bool, bool),
 }
 
 impl AutoForm {
+    /// Rellena el formulario con una automatización guardada (para editarla).
+    fn from(a: &msa_core::Automation) -> Self {
+        let text = a.when.text();
+        let (word, rest) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+        let nums: Vec<u32> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        let when = AUTO_WHEN.iter().position(|w| w.1 == word).unwrap_or(0);
+        let (minutes, percent, secs) = match word {
+            "cada" => (nums[0], 90, 10),
+            "cpu-alta" | "gpu-alta" => (30, nums[0], nums[1]),
+            "fps-bajo" => (30, nums[0], 10),
+            _ => (30, 90, 10),
+        };
+        let app = if nums.is_empty() { rest.to_string() } else { String::new() };
+        let actions = a.actions.iter().map(|c| (7, c.clone(), 1)).collect();
+        Self { name: a.name.clone(), when, app, minutes, percent, secs, actions, cond: a.conditions.as_ref().map_or(String::new(), |c| c.text()), add_if: (0, String::new(), false, false) }
+    }
+
     fn command(&self) -> Option<String> {
         let (_, word) = AUTO_WHEN[self.when];
         let when = match word {
             "abre" | "cierra" | "activa" if self.app.trim().is_empty() => return None,
-            "abre" | "cierra" | "activa" => format!("{word} {}", self.app.trim()),
+            "abre" | "cierra" | "activa" | "conecta" | "cae" | "reconecta" => format!("{word} {}", self.app.trim()).trim_end().to_string(),
             "cada" => format!("cada {}", self.minutes.max(1)),
+            "cpu-alta" | "gpu-alta" => format!("{word} {} {}", self.percent.clamp(1, 100), self.secs.clamp(1, 3600)),
+            "fps-bajo" => format!("fps-bajo {}", self.percent.clamp(1, 240)),
             w => w.to_string(),
         };
+        let cond = self.cond.trim();
+        if !cond.is_empty() && msa_core::Cond::parse(cond).is_err() {
+            return None;
+        }
+        let when = if cond.is_empty() { when } else { format!("{when} si {cond}") };
         let actions: Vec<String> = self
             .actions
             .iter()
@@ -2819,6 +3933,7 @@ impl AutoForm {
 /// «abre osu!.exe» → «Al abrir osu!.exe».
 fn auto_when_label(t: &msa_core::Trigger) -> String {
     use msa_core::Trigger::*;
+    let dest = |d: &str| if d.is_empty() { "un destino".to_string() } else { format!("«{d}»") };
     match t {
         Opens { app } => format!("Al abrir {app}"),
         Closes { app } => format!("Al cerrar {app}"),
@@ -2826,6 +3941,15 @@ fn auto_when_label(t: &msa_core::Trigger) -> String {
         StreamStarts => "Al empezar el directo".into(),
         StreamEnds => "Al terminar el directo".into(),
         Every { minutes } => format!("Cada {minutes} min"),
+        DestConnected { dest: d } => format!("Al conectar {}", dest(d)),
+        DestDown { dest: d } => format!("Al caerse {}", dest(d)),
+        DestReconnecting { dest: d } => format!("Al reintentar {}", dest(d)),
+        CpuAbove { percent, secs } => format!("CPU por encima del {percent} % durante {secs} s"),
+        GpuAbove { percent, secs } => format!("GPU por encima del {percent} % durante {secs} s"),
+        FpsBelow { fps } => format!("Motor por debajo de {fps} FPS"),
+        RecordingStarts => "Al empezar a grabar".into(),
+        RecordingEnds => "Al terminar de grabar".into(),
+        ReplaySaved => "Al guardar un replay".into(),
     }
 }
 
@@ -2899,7 +4023,7 @@ impl Viewer<'_> {
 
 impl Edit {
     fn open_wizard(&mut self) {
-        self.wizard = Some(Wizard { step: 0, content: crate::wizard::Content::Game, upload_mbps: 0.0, hw: crate::diag::hardware(), use_fps: true, use_profiles: true });
+        self.wizard = Some(Wizard { step: 0, content: crate::wizard::Content::Game, upload_mbps: 0.0, hw: crate::diag::hardware(), use_fps: true, use_profiles: true, win: crate::diag::windows_checks(), bench: None });
     }
 
     /// Asistente (AUT-01..15): el equipo, para qué se emite y la subida → recomendación que se aplica marcando.
@@ -2966,6 +4090,37 @@ impl Edit {
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new("La app codifica con la gráfica (no con el procesador), así que al juego casi no le quita nada.").small().color(nebula::muted()));
+                ui.add_space(10.0);
+                heading(ui, "¿Llega el codificador?");
+                match w.bench.as_ref().map(|b| b.lock().unwrap().clone()) {
+                    None => {
+                        if ui.button("Medir el codificador").on_hover_text("Codifica 120 fotogramas a 1080p60 con 6, 12 y 20 Mbps. Mejor con el juego cerrado").clicked() {
+                            let b = Arc::new(Mutex::new(None));
+                            let out = b.clone();
+                            // en otro hilo: crear el codificador y codificar tarda segundos
+                            std::thread::spawn(move || *out.lock().unwrap() = Some(crate::wizard::bench_encoder().map(|r| crate::wizard::bench_text(&r))));
+                            w.bench = Some(b);
+                        }
+                        ui.label(RichText::new("Puede tardar unos segundos.").small().color(nebula::muted()));
+                    }
+                    Some(None) => {
+                        ui.label("Midiendo el codificador… puede tardar unos segundos.");
+                    }
+                    Some(Some(Ok(lines))) => {
+                        for l in lines {
+                            ui.label(l);
+                        }
+                    }
+                    Some(Some(Err(e))) => drop(ui.label(RichText::new(format!("No se pudo medir: {e}")).color(nebula::YELLOW))),
+                }
+                ui.add_space(10.0);
+                heading(ui, "Windows");
+                for (line, tip) in w.win.lines() {
+                    ui.label(line);
+                    if let Some(t) = tip {
+                        ui.label(RichText::new(format!("  → {t}")).small().color(nebula::YELLOW));
+                    }
+                }
             }
             1 => {
                 for (c, name, help) in Content::ALL {
@@ -2980,6 +4135,20 @@ impl Edit {
                     ui.label(RichText::new(if w.upload_mbps == 0.0 { "no lo sé" } else { "" }).color(nebula::muted()));
                 });
                 ui.label(RichText::new("Mídela en speedtest.net (el número de «Subida»). Con ella el asistente comprueba que te llega para todas las emisiones.").small().color(nebula::muted()));
+                // AUT-06: con la clave de Twitch se mide de verdad, con su prueba de ancho de banda (no sale en directo)
+                if let Some((id, _)) = s.config_dests.iter().find(|(id, _)| id.starts_with("twitch") && !s.keyless.contains(id)) {
+                    ui.horizontal(|ui| {
+                        if ui.button("Medir con Twitch (10 s)").on_hover_text("Envía 10 s de prueba al servidor de Twitch en modo «bandwidthtest»: nadie lo ve y no sales en directo").clicked() {
+                            cmds.push(format!("prueba-subida {id}"));
+                        }
+                        if let Some((msg, kbps)) = &s.upload_test {
+                            ui.label(msg);
+                            if *kbps > 0 && ui.button("Usar").clicked() {
+                                w.upload_mbps = *kbps as f32 / 1000.0;
+                            }
+                        }
+                    });
+                }
             }
             _ => {
                 let changed_fps = p.fps != s.fps.0;
@@ -3013,7 +4182,7 @@ impl Edit {
                     }
                 }
                 ui.add_space(10.0);
-                ui.label(RichText::new("Todo se puede cambiar después en Ajustes › Vídeo y en cada destino. Los FPS se aplican al reabrir la app.").small().color(nebula::muted()));
+                ui.label(RichText::new("Todo se puede cambiar después en Ajustes › Vídeo y en cada destino. Los FPS se aplican con «Aplicar ahora» en Ajustes › Vídeo.").small().color(nebula::muted()));
             }
         });
         if close {
@@ -3049,15 +4218,30 @@ impl Edit {
                 });
             }
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.chat_input).hint_text("Canal de Twitch (nombre o enlace)").desired_width(ui.available_width() - 80.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.chat_input).hint_text("Canal de Twitch o enlace de kick.com").desired_width(ui.available_width() - 80.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let name = self.chat_input.trim().to_string();
                 if (ui.add_enabled(!name.is_empty(), egui::Button::new("Añadir")).clicked() || enter) && !name.is_empty() {
-                    cmds.push(format!("chat twitch {name}"));
+                    let platform = if name.to_lowercase().contains("kick.com") { "kick" } else { "twitch" };
+                    cmds.push(format!("chat {platform} {name}"));
                     self.chat_input.clear();
                 }
             });
-            ui.label(RichText::new("Se lee sin iniciar sesión: no hace falta ninguna clave.").small().color(nebula::muted()));
+            // palabras que resaltan (CHA-07): clic en una para quitarla
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Resaltar:").small().color(nebula::muted()));
+                for w in &s.chat_highlight {
+                    if ui.small_button(format!("{w} ×")).on_hover_text("Dejar de resaltar").clicked() {
+                        cmds.push(format!("chat-resaltar quitar {w}"));
+                    }
+                }
+                let r = ui.add(egui::TextEdit::singleline(&mut self.chat_word).hint_text("palabra").desired_width(90.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.chat_word.trim().is_empty() {
+                    cmds.push(format!("chat-resaltar {}", self.chat_word.trim()));
+                    self.chat_word.clear();
+                }
+            });
+            ui.label(RichText::new("Se lee sin iniciar sesión: no hace falta ninguna clave. Se resaltan las menciones a tu canal. YouTube y escribir en el chat necesitan conectar la cuenta (próximamente).").small().color(nebula::muted()));
         });
         // filtro por plataforma (CHA-03): solo aparece con más de una
         let mut platforms: Vec<&str> = s.chat_channels.iter().map(|c| c.0.as_str()).collect();
@@ -3080,34 +4264,69 @@ impl Edit {
             return;
         }
         let several = s.chat_channels.len() > 1;
+        let words = crate::chat::highlight_words(s);
         egui::ScrollArea::vertical().id_salt("chat").auto_shrink([false; 2]).stick_to_bottom(true).show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
             let font = egui::TextStyle::Body.resolve(ui.style());
+            let side = font.size * 1.4;
             for m in s.chat.iter().filter(|m| self.chat_filter.as_deref().is_none_or(|f| f == m.platform)) {
-                let mut job = egui::text::LayoutJob::default();
-                let fmt = |color: Color32| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
-                let lg = platform_logo(ui.ctx(), m.platform);
-                if lg.is_none() {
-                    let (bc, bt) = brand(m.platform);
-                    job.append(&format!("{} ", bt.to_uppercase()), 0.0, fmt(bc));
-                }
-                if several {
-                    job.append(&format!("#{} ", m.channel), 0.0, fmt(nebula::muted()));
-                }
-                job.append(&m.user, 0.0, egui::TextFormat { italics: m.action, ..fmt(name_color(m)) });
-                job.append(if m.action { " " } else { ": " }, 0.0, fmt(nebula::muted()));
-                job.append(&m.text, 0.0, egui::TextFormat { italics: m.action, ..fmt(nebula::text()) });
-                match lg {
-                    Some(t) => {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(15.0, 15.0)));
-                            ui.add(egui::Label::new(job).wrap());
-                        });
-                    }
-                    None => {
+                let fmt = |color: Color32| egui::TextFormat { font_id: font.clone(), color, italics: m.action, ..Default::default() };
+                let hl = crate::chat::is_highlight(m, &words);
+                let fill = if hl { nebula::accent().gamma_multiply(0.25) } else { Color32::TRANSPARENT };
+                let row = egui::Frame::new().fill(fill).corner_radius(4).inner_margin(egui::Margin::symmetric(3, 1)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let mut job = egui::text::LayoutJob::default();
+                        match platform_logo(ui.ctx(), m.platform) {
+                            Some(t) => {
+                                ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(15.0, 15.0)));
+                                ui.add_space(5.0);
+                            }
+                            None => {
+                                let (bc, bt) = brand(m.platform);
+                                job.append(&format!("{} ", bt.to_uppercase()), 0.0, fmt(bc));
+                            }
+                        }
+                        // insignias: etiquetas pequeñas de color
+                        for b in &m.badges {
+                            let c = match *b {
+                                "broadcaster" => Color32::from_rgb(0xe9, 0x19, 0x16),
+                                "moderator" => Color32::from_rgb(0x00, 0xad, 0x03),
+                                "vip" => Color32::from_rgb(0xe0, 0x05, 0xb9),
+                                _ => Color32::from_rgb(0x82, 0x05, 0xb4),
+                            };
+                            egui::Frame::new().fill(c).corner_radius(3).inner_margin(egui::Margin::symmetric(3, 0)).show(ui, |ui| {
+                                ui.label(RichText::new(crate::chat::badge_label(b)).size(9.0).strong().color(Color32::WHITE));
+                            });
+                            ui.add_space(3.0);
+                        }
+                        if several {
+                            job.append(&format!("#{} ", m.channel), 0.0, fmt(nebula::muted()));
+                        }
+                        job.append(&m.user, 0.0, fmt(name_color(m)));
+                        job.append(if m.action { " " } else { ": " }, 0.0, fmt(nebula::muted()));
                         ui.label(job);
+                        // texto y emotes: el emote que aún no está (o no se pudo bajar) se ve como texto
+                        for (text, url) in crate::chat::segments(m) {
+                            match url.and_then(|u| emote_texture(ui.ctx(), u)) {
+                                Some(t) => {
+                                    let size = t.resolution_vec2();
+                                    ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(side * size.x / size.y.max(1.0), side))).on_hover_text(text);
+                                }
+                                None => {
+                                    ui.label(egui::text::LayoutJob::single_section(text.to_string(), fmt(nebula::text())));
+                                }
+                            }
+                        }
+                    });
+                });
+                row.response.interact(egui::Sense::click()).context_menu(|ui| {
+                    if ui.button("Mostrar en el directo").on_hover_text("Sale en la fuente «Mensaje destacado» unos segundos").clicked() {
+                        cmds.push(format!("chat-mostrar {}", m.id));
+                        ui.close();
                     }
-                }
+                });
             }
         });
     }
@@ -3120,12 +4339,19 @@ impl Edit {
             g.2 = Some(Instant::now());
             let p = self.pickers.clone();
             std::thread::spawn(move || {
-                let (m, w) = (capture::list_monitors(), capture::list_windows());
+                // cámaras y capturadoras (UVC: Elgato, etc.) incluidas
+                let (m, w, c) = (capture::list_monitors(), capture::list_windows(), capture::list_cameras().unwrap_or_default());
                 let mut g = p.lock().unwrap();
-                (g.0, g.1) = (m, w);
+                (g.0, g.1, g.3) = (m, w, c);
             });
         }
         (g.0.clone(), g.1.clone())
+    }
+
+    /// Cámaras y capturadoras conectadas (se leen con `lists`).
+    fn camera_list(&self) -> Vec<String> {
+        self.lists();
+        self.pickers.lock().unwrap().3.clone()
     }
 
     /// Ventana «Añadir»: lo propio de cada tipo y en qué lienzo. Devuelve true al añadir o cancelar.
@@ -3143,6 +4369,29 @@ impl Edit {
                 }
                 for (i, m) in monitors.iter().enumerate() {
                     ui.radio_value(&mut self.add_pick.0, i, m);
+                }
+                // FUE-04: una parte de la pantalla = la pantalla entera con recorte (el de cualquier capa)
+                let size = capture::monitor_rects().get(self.add_pick.0).map(|r| [r[2].max(1) as u32, r[3].max(1) as u32]);
+                let mut on = self.region.is_some();
+                if ui.checkbox(&mut on, "Solo una región").on_hover_text("Captura solo un rectángulo de la pantalla (p. ej. un chat o un mapa)").changed() {
+                    self.region = on.then(|| size.map_or([0, 0, 640, 360], |[w, h]| [w / 4, h / 4, w / 2, h / 2]));
+                }
+                if let (Some(r), Some([mw, mh])) = (self.region.as_mut(), size) {
+                    egui::Grid::new("region").num_columns(4).spacing([6.0, 4.0]).show(ui, |ui| {
+                        ui.label("X");
+                        ui.add(egui::DragValue::new(&mut r[0]).range(0..=mw - 1).suffix(" px"));
+                        ui.label("Y");
+                        ui.add(egui::DragValue::new(&mut r[1]).range(0..=mh - 1).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Ancho");
+                        let (wmax, hmax) = (mw - r[0], mh - r[1]);
+                        ui.add(egui::DragValue::new(&mut r[2]).range(1..=wmax).suffix(" px"));
+                        ui.label("Alto");
+                        ui.add(egui::DragValue::new(&mut r[3]).range(1..=hmax).suffix(" px"));
+                        ui.end_row();
+                    });
+                    (r[2], r[3]) = (r[2].min(mw - r[0]).max(1), r[3].min(mh - r[1]).max(1));
+                    ui.label(RichText::new(format!("En píxeles de la pantalla ({mw}×{mh}). Luego se ajusta con el recorte en Propiedades.")).small().color(nebula::muted()));
                 }
                 (!monitors.is_empty()).then(|| format!("pantalla {}", self.add_pick.0.min(monitors.len() - 1) + 1))
             }
@@ -3166,9 +4415,15 @@ impl Edit {
                 (!self.add_pick.1.is_empty()).then(|| format!("ventana {}", self.add_pick.1))
             }
             SrcKind::Camara => {
-                ui.label("Se abre la misma cámara que en las demás escenas (hay una abierta a la vez).");
-                ui.label(RichText::new("La cámara y su resolución se eligen después, en Propiedades.").small().color(nebula::muted()));
-                Some("webcam".to_string())
+                let list = self.camera_list();
+                egui::ComboBox::from_id_salt("anadir-camara").selected_text(if self.cam_pick.is_empty() { "La misma que las demás capas" } else { self.cam_pick.as_str() }).width(260.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cam_pick, String::new(), "La misma que las demás capas");
+                    for c in &list {
+                        ui.selectable_value(&mut self.cam_pick, c.clone(), c);
+                    }
+                });
+                ui.label(RichText::new("Las capturadoras HDMI (Elgato y otras UVC) salen aquí como una cámara más. Cada dispositivo se abre una vez; la resolución y los FPS (hasta 1080p60 o lo que dé) se eligen en Propiedades.").small().color(nebula::muted()));
+                Some(if self.cam_pick.is_empty() { "webcam".to_string() } else { format!("webcam {}", self.cam_pick) })
             }
             SrcKind::Web => {
                 ui.label("Enlace de la página (overlay de tosu, alertas, un chat, cualquier web…)");
@@ -3198,8 +4453,20 @@ impl Edit {
                     let name = std::path::Path::new(&self.img_path).file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned());
                     ui.label(RichText::new(if name.is_empty() { "Ningún archivo".into() } else { name }).color(nebula::muted()));
                 });
-                ui.label(RichText::new("Empieza desde el principio al entrar en su escena y se repite. Suena por «multimedia» en el mezclador.").small().color(nebula::muted()));
+                ui.label(RichText::new("Empieza desde el principio al entrar en su escena y se repite. Suena por «multimedia» en el mezclador. En Propiedades se añaden más archivos (lista de reproducción).").small().color(nebula::muted()));
                 (!self.img_path.is_empty()).then(|| format!("video {}", self.img_path))
+            }
+            SrcKind::Presentacion => {
+                if self.slide_secs == 0 {
+                    self.slide_secs = 5;
+                }
+                slide_list_ui(ui, &mut self.slide_paths);
+                ui.horizontal(|ui| {
+                    ui.label("Cada imagen");
+                    ui.add(egui::DragValue::new(&mut self.slide_secs).range(1..=3600).suffix(" s"));
+                });
+                ui.label(RichText::new("Una carpeta muestra sus imágenes por orden de nombre (y las nuevas que pongas). Orden aleatorio y fundido, en Propiedades.").small().color(nebula::muted()));
+                (!self.slide_paths.is_empty()).then(|| format!("pase {} {}", self.slide_secs, self.slide_paths.join("|")))
             }
             SrcKind::Escena => {
                 let others: Vec<&String> = s.scenes.iter().filter(|n| **n != s.edit_scene).collect();
@@ -3245,15 +4512,29 @@ impl Edit {
                 });
             });
         }
+        // SEG-06: una pantalla o ventana nueva en la escena que está al aire sale en directo al instante (notificaciones,
+        // contraseñas…): se pide confirmarlo. En modo estudio se añade a la vista previa y no hace falta.
+        let risky = matches!(k, SrcKind::Pantalla | SrcKind::Ventana) && s.edit_scene == s.scene && s.dests.iter().any(|d| d.3 && d.2);
+        if risky {
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.confirm_live, RichText::new("Estás en directo: se verá al momento lo que haya en esa pantalla o ventana").color(nebula::YELLOW));
+        }
         let mut done = false;
+        let allowed = arg.is_some() && (!risky || self.confirm_live);
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
             ui.horizontal(|ui| {
-                if ui.add_enabled(arg.is_some(), primary("Añadir", nebula::accent()).min_size(egui::vec2(100.0, 30.0))).clicked()
+                if ui.add_enabled(allowed, primary("Añadir", nebula::accent()).min_size(egui::vec2(100.0, 30.0))).clicked()
                     && let Some(arg) = &arg
                 {
                     let lanes: Vec<usize> = if self.add_to == usize::MAX { (0..s.previews.len()).collect() } else { vec![self.add_to.min(s.previews.len().saturating_sub(1))] };
                     for &l in &lanes {
                         cmds.push(format!("capa-nueva {} {} {arg}", s.edit_scene, s.previews[l].0));
+                        // la región: recorte de la pantalla entera (izquierda, arriba, derecha, abajo)
+                        if let (SrcKind::Pantalla, Some([x, y, w, h]), Some(r)) = (k, self.region, capture::monitor_rects().get(self.add_pick.0)) {
+                            let (mw, mh) = (r[2].max(1) as u32, r[3].max(1) as u32);
+                            let n = s.canvases.get(l).map_or(0, |c| c.1.len());
+                            cmds.push(format!("recorte {} {} {n} {x} {y} {} {}", s.edit_scene, s.previews[l].0, mw.saturating_sub(x + w), mh.saturating_sub(y + h)));
+                        }
                     }
                     // como en OBS: al añadir se abren sus propiedades
                     let l = lanes[0];
@@ -3261,7 +4542,8 @@ impl Edit {
                     self.src_lane = l;
                     self.props_open = true;
                     self.props_wait = Some(Instant::now());
-                    (self.web_url, self.text, self.img_path) = Default::default();
+                    (self.web_url, self.text, self.img_path, self.slide_paths, self.region) = Default::default();
+                    self.confirm_live = false;
                     done = true;
                 }
                 if ui.add(egui::Button::new("Cancelar").min_size(egui::vec2(90.0, 30.0))).clicked() {
@@ -3279,12 +4561,12 @@ impl Edit {
                 ui.label("Ese destino ya no existe.");
                 return;
             }
-            // añadido en esta sesión: ya se le puede poner la clave y probar; emite al reabrir la app
+            // recién añadido: el motor lo está preparando; ya se le puede poner la clave y probar
             ui.horizontal(|ui| {
                 badge(ui, id);
                 ui.label(RichText::new(dest_title(id, &s.previews.iter().map(|p| p.0.as_str()).collect::<Vec<_>>())).size(17.0).strong());
             });
-            ui.label(RichText::new("Nuevo: empieza a funcionar al reabrir la app (delay y perfil, también entonces).").small().color(nebula::accent_text()));
+            ui.label(RichText::new("Nuevo: se está preparando. Si no aparece enseguida, mira el log (p. ej. la GPU sin codificadores libres).").small().color(nebula::accent_text()));
             ui.add_space(10.0);
             heading(ui, "Clave de emisión");
             if self.key_form.as_ref().is_none_or(|f| f.0 != id) {
@@ -3346,9 +4628,46 @@ impl Edit {
             .response
             .on_hover_text("Calidad lista para cada plataforma");
             ui.end_row();
+            if let Some(o) = s.dest_opts.iter().find(|o| o.id == id) {
+                dest_options(ui, s, o, cmds);
+            }
+            // DEL-10: perfiles de delay con nombre, para varios destinos a la vez
+            ui.label(RichText::new("Perfil de delay").color(nebula::muted()));
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("perfil-delay").selected_text(s.delay_profiles.iter().find(|p| p.1 == *delay).map_or("—", |p| p.0.as_str())).width(120.0).show_ui(ui, |ui| {
+                    if s.delay_profiles.is_empty() {
+                        ui.label(RichText::new("Guarda uno con el delay de ahora").small().color(nebula::muted()));
+                    }
+                    for (name, secs) in &s.delay_profiles {
+                        if ui.selectable_label(*secs == *delay, format!("{name} ({secs} s)")).clicked() {
+                            cmds.push(format!("delay-perfil aplicar {id} {name}"));
+                        }
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(&mut self.delay_name).hint_text("Torneo 120 s").desired_width(100.0));
+                let name = self.delay_name.trim().to_string();
+                if ui.add_enabled(!name.is_empty(), egui::Button::new("Guardar")).on_hover_text("Guarda el delay de ahora con ese nombre").clicked() {
+                    cmds.push(format!("delay-perfil guardar {delay} {name}"));
+                    self.delay_name.clear();
+                }
+                if let Some((name, _)) = s.delay_profiles.iter().find(|p| p.1 == *delay)
+                    && ui.button("A todas").on_hover_text(format!("Pone «{name}» en todas las emisiones")).clicked()
+                {
+                    cmds.push(format!("delay-perfil aplicar todo {name}"));
+                }
+            });
+            ui.end_row();
         });
         if self.profile_note {
-            ui.label(RichText::new("Perfil guardado: se aplica la próxima vez que abras la app.").small().color(nebula::accent_text()));
+            ui.label(RichText::new("Perfil guardado: ya está aplicado (si emitía, se reconecta con él en un segundo).").small().color(nebula::accent_text()));
+        }
+        // EST-10: lo que sale aquí con la escena al aire, para comprobarlo antes de emitir
+        if let Some((_, video, audio)) = s.dest_check.iter().find(|d| d.0 == id) {
+            ui.add_space(12.0);
+            heading(ui, &format!("Qué sale ahora (escena {})", capitalize(&s.scene)));
+            let list = |v: &[String]| if v.is_empty() { "nada".to_string() } else { v.join(", ") };
+            ui.label(RichText::new(format!("Imagen: {}", list(video))).small()).on_hover_text("Fuentes visibles de su lienzo, de abajo arriba");
+            ui.label(RichText::new(format!("Audio: {}", list(audio))).small()).on_hover_text("Fuentes sin silenciar que se oyen en este destino (rutas del mezclador)");
         }
         ui.add_space(12.0);
         heading(ui, "Clave de emisión");
@@ -3373,7 +4692,7 @@ impl Edit {
                 (self.dest_win, self.key_form) = (None, None);
             }
         } else {
-            ui.label(RichText::new("Quitado: desaparece al reabrir la app (Deshacer lo recupera).").small().color(nebula::PINK));
+            ui.label(RichText::new("Quitado (Deshacer lo recupera).").small().color(nebula::PINK));
         }
     }
 
@@ -3397,12 +4716,23 @@ impl Edit {
                 0 => self.general_ui(ui, s, cmds),
                 1 => self.video_ui(ui, s, cmds),
                 2 => {
+                    heading(ui, "Adelanto del audio");
+                    ui.horizontal(|ui| {
+                        let v = self.lead_edit.get_or_insert(s.audio_lead_ms);
+                        ui.add(egui::DragValue::new(v).range(0..=msa_core::MAX_AUDIO_LEAD_MS).suffix(" ms"));
+                        if ui.add_enabled(*v != s.audio_lead_ms, egui::Button::new("Usar")).clicked() {
+                            cmds.push(format!("adelanto-audio {v}"));
+                            self.lead_edit = None;
+                        }
+                    });
+                    ui.label(RichText::new("Cuánto se adelanta el sonido para ir a la par que la imagen (40 ms por defecto). Si en tus grabaciones el sonido llega tarde, súbelo; si llega antes, bájalo. Se aplica al iniciar cada emisión o grabación.").small().color(nebula::muted()));
+                    ui.add_space(10.0);
                     ui.label(RichText::new("Lo mismo que el engranaje de cada fuente en el mezclador.").small().color(nebula::muted()));
                     ui.add_space(6.0);
                     for a in &s.audio {
                         egui::Frame::new().fill(nebula::surface()).corner_radius(8).inner_margin(12).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            audio_menu(ui, a, &mut self.aux, cmds);
+                            audio_menu(ui, s, a, &mut self.aux, cmds);
                         });
                         ui.add_space(8.0);
                     }
@@ -3410,9 +4740,36 @@ impl Edit {
                 3 => self.style_ui(ui),
                 4 => self.hotkeys_ui(ui, s, cmds),
                 5 => self.automations_ui(ui, s, cmds),
+                6 => self.remote_ui(ui),
+                7 => self.panels_ui(ui),
                 _ => {
                     for l in &s.status {
                         ui.monospace(l);
+                    }
+                    ui.add_space(8.0);
+                    heading(ui, "Últimos 10 minutos");
+                    let samples: Vec<crate::stats::Sample> = {
+                        let h = crate::stats::HISTORY.lock().unwrap();
+                        h.iter().skip(h.len().saturating_sub(120)).cloned().collect()
+                    };
+                    stats_graph(ui, &samples, s.fps.1);
+                    ui.horizontal(|ui| {
+                        if ui.button("Exportar informe").on_hover_text("La última hora en CSV y un resumen con medias y picos, en la carpeta de logs").clicked() {
+                            std::thread::spawn(|| match crate::stats::export_report() {
+                                Ok(path) => {
+                                    log::info!("Informe guardado en {}", path.display());
+                                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                                }
+                                Err(e) => log::warn!("no se pudo guardar el informe: {e}"),
+                            });
+                        }
+                        let busy = s.impact.as_deref().is_some_and(|m| m.starts_with("Midiendo"));
+                        if ui.add_enabled(!busy, egui::Button::new("Medir impacto (30 s)")).on_hover_text("Con el juego abierto y en movimiento: FPS del juego sin vista previa ni codificación, con vista previa y codificando (sin emitir)").clicked() {
+                            cmds.push("medir-impacto".into());
+                        }
+                    });
+                    if let Some(m) = &s.impact {
+                        ui.label(RichText::new(m).color(nebula::cyan()));
                     }
                     ui.add_space(8.0);
                     heading(ui, "Log");
@@ -3430,6 +4787,37 @@ impl Edit {
     }
 
     fn general_ui(&mut self, ui: &mut egui::Ui, s: &Shared, cmds: &mut Vec<String>) {
+        heading(ui, "Diagnóstico");
+        ui.horizontal(|ui| {
+            if ui.button("Crear paquete de diagnóstico").on_hover_text("Equipo, codificadores, configuración y logs, sin claves: para pedir ayuda (NEW-01)").clicked() {
+                // en otro hilo: lista codificadores y lee el log, y la ventana no debe congelarse
+                std::thread::spawn(|| match crate::diag::write_report(crate::CONFIG_FILE) {
+                    Ok(path) => {
+                        log::info!("Diagnóstico guardado en {} (sin claves; revísalo antes de enviarlo)", path.display());
+                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                    }
+                    Err(e) => log::warn!("no se pudo crear el diagnóstico: {e}"),
+                });
+            }
+            if ui.button("Abrir carpeta de logs").clicked() {
+                let _ = std::process::Command::new("explorer").arg(std::env::current_dir().unwrap_or_default().join("logs")).spawn();
+            }
+        });
+        ui.add_space(14.0);
+        heading(ui, "Actualizaciones");
+        if let Some(tag) = crate::update::NEWER.lock().unwrap().clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Hay una versión nueva: {tag}")).color(nebula::YELLOW));
+                if ui.button("Descargar").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(crate::update::RELEASES_URL).spawn();
+                }
+            });
+        }
+        let mut check = !self.no_updates;
+        if ui.checkbox(&mut check, "Buscar versiones nuevas al abrir").on_hover_text("Pregunta a GitHub por la última versión publicada; no se envía nada tuyo. La app no tiene telemetría (SEG-09).").changed() {
+            self.no_updates = !check;
+        }
+        ui.add_space(14.0);
         heading(ui, "Asistente de configuración");
         if ui.button("Abrir el asistente").on_hover_text("Mira tu equipo y tu conexión y recomienda FPS y calidad de cada emisión").clicked() {
             self.open_wizard();
@@ -3462,10 +4850,42 @@ impl Edit {
                 }
             }
             ui.label(RichText::new("Cada colección guarda sus escenas y fuentes.").small().color(nebula::muted()));
+            ui.horizontal(|ui| {
+                if ui.button("Importar de OBS…").on_hover_text("Una colección de escenas de OBS (%APPDATA%\\obs-studio\\basic\\scenes); entra como colección nueva").clicked()
+                    && let Some(p) = pick_file("Colecciones de OBS\0*.json\0\0")
+                {
+                    cmds.push(format!("importar-obs {p}"));
+                }
+                if ui.button("Exportar colección…").on_hover_text("Un .bolcol y una carpeta con sus imágenes y vídeos, para compartir: sin destinos, claves ni tokens de las páginas").clicked()
+                    && let Some(p) = save_file("Colecciones de Black Orbit\0*.bolcol\0\0", "", "bolcol")
+                {
+                    cmds.push(format!("coleccion-exportar {p}"));
+                }
+                if ui.button("Importar colección…").clicked()
+                    && let Some(p) = pick_file("Colecciones de Black Orbit\0*.bolcol\0\0")
+                {
+                    cmds.push(format!("coleccion-importar {p}"));
+                }
+            });
         }
+        ui.add_space(14.0);
+        heading(ui, "Escena de respaldo");
+        let shown = s.fallback_scene.as_deref().map_or("Ninguna".to_string(), capitalize);
+        egui::ComboBox::from_id_salt("respaldo").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+            if ui.selectable_label(s.fallback_scene.is_none(), "Ninguna").clicked() && s.fallback_scene.is_some() {
+                cmds.push("respaldo quitar".into());
+            }
+            for sc in &s.scenes {
+                if ui.selectable_label(s.fallback_scene.as_ref() == Some(sc), capitalize(sc)).clicked() {
+                    cmds.push(format!("respaldo {sc}"));
+                }
+            }
+        });
+        ui.label(RichText::new("En directo, si el juego o la ventana capturada desaparece 3 s, se pasa a esta escena (p. ej. «Vuelvo enseguida») y se vuelve sola cuando regresa.").small().color(nebula::muted()));
         ui.add_space(14.0);
         heading(ui, "Transición entre escenas");
         transition_combo(ui, s, 200.0, cmds);
+        self.transition_params(ui, s, cmds);
         ui.add_space(4.0);
         if self.trans.is_none_or(|t| t.1.elapsed() > Duration::from_millis(600)) {
             self.trans = Some((s.transition_ms, Instant::now() - Duration::from_secs(1)));
@@ -3479,6 +4899,45 @@ impl Edit {
         if (r.drag_stopped() || (r.changed() && !r.dragged())) && t.0 != s.transition_ms {
             cmds.push(format!("transicion {}", t.0));
         }
+        ui.add_space(14.0);
+        heading(ui, "Grabación");
+        let mut with = s.record_with_stream;
+        if ui.checkbox(&mut with, "Grabar también al iniciar la transmisión").on_hover_text("«Iniciar transmisión» inicia las grabaciones y «Detener transmisión» las para").changed() {
+            cmds.push(format!("grabar-con-directo {}", if with { "si" } else { "no" }));
+        }
+        // códec de cada grabación .mkv (SAL-07/08): HEVC y AV1 si la GPU los codifica
+        for o in s.dest_opts.iter().filter(|o| o.other_codecs && !s.dests.iter().any(|d| d.0 == o.id && d.3)) {
+            ui.horizontal(|ui| {
+                ui.label(format!("Códec de «{}»", o.id));
+                egui::ComboBox::from_id_salt(("codec-grab", &o.id)).selected_text(o.codec.label()).show_ui(ui, |ui| {
+                    for c in msa_core::VideoCodec::ALL {
+                        if ui.add_enabled(s.codecs.contains(&c), egui::Button::selectable(o.codec == c, c.label())).on_disabled_hover_text("Esta GPU no tiene codificador por hardware de ese códec").clicked() && o.codec != c {
+                            cmds.push(format!("destino-opcion {} codec {}", o.id, c.name()));
+                        }
+                    }
+                });
+            });
+        }
+        for (id, minutes, mb) in &s.rec_split {
+            let v = self.split_edit.entry(id.clone()).or_insert((*minutes, *mb));
+            ui.horizontal(|ui| {
+                ui.label(format!("Dividir «{id}» cada"));
+                ui.add(egui::DragValue::new(&mut v.0).range(0..=msa_core::MAX_SPLIT_MINUTES).suffix(" min"));
+                ui.label("o");
+                ui.add(egui::DragValue::new(&mut v.1).range(0..=*msa_core::SPLIT_MB.end()).speed(10.0).suffix(" MB"));
+                if ui.add_enabled(*v != (*minutes, *mb), egui::Button::new("Usar")).on_hover_text("0 = sin dividir. Se aplica al iniciar la grabación; cada parte empieza en un fotograma clave").clicked() {
+                    cmds.push(format!("dividir {id} {} {}", v.0, v.1));
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Convertir MKV a MP4…").on_hover_text("Copia una grabación .mkv a .mp4 al lado, sin recodificar (rápido, misma calidad)").clicked()
+                && let Some(p) = pick_file("Grabaciones MKV\0*.mkv\0\0")
+            {
+                cmds.push(format!("remux {p}"));
+            }
+        });
+        ui.label(RichText::new("Pausar, reanudar y «marcador <texto>» también van con atajo (Ajustes › Atajos).").small().color(nebula::muted()));
     }
 
     fn video_ui(&mut self, ui: &mut egui::Ui, s: &Shared, cmds: &mut Vec<String>) {
@@ -3501,15 +4960,72 @@ impl Edit {
         });
         ui.label(RichText::new("De los lienzos y de las emisiones que no piden menos. Más de 60 solo se nota si el juego y tu monitor llegan; súbele el bitrate al destino.").small().color(nebula::muted()));
         if s.fps.0 != s.fps.1 {
-            ui.label(RichText::new(format!("Ahora a {} FPS: los {} se aplican al reabrir la app", s.fps.1, s.fps.0)).small().color(nebula::PINK));
+            ui.label(RichText::new(format!("Ahora a {} FPS: los {} se aplican con «Aplicar ahora»", s.fps.1, s.fps.0)).small().color(nebula::PINK));
             let busy = s.dests.iter().any(|d| d.2);
-            if ui.add_enabled(!busy, egui::Button::new("Reabrir ahora")).on_disabled_hover_text("Para antes las emisiones y grabaciones").clicked() {
-                match reopen() {
-                    Ok(()) => ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
-                    Err(e) => log::warn!("no se pudo reabrir la app: {e}"),
-                }
+            if ui.add_enabled(!busy, egui::Button::new("Aplicar ahora")).on_hover_text("Reinicia el motor en un segundo, sin cerrar la ventana").on_disabled_hover_text("Para antes las emisiones y grabaciones").clicked() {
+                cmds.push("reiniciar-motor".into());
             }
         }
+        ui.add_space(14.0);
+        heading(ui, "Rendimiento");
+        let label = |p: msa_core::PerfProfile| match p {
+            msa_core::PerfProfile::Rendimiento => "Máximo rendimiento del juego",
+            msa_core::PerfProfile::Equilibrado => "Equilibrado",
+            msa_core::PerfProfile::Calidad => "Máxima calidad",
+        };
+        egui::ComboBox::from_id_salt("perfil-rendimiento").selected_text(label(s.profile)).width(240.0).show_ui(ui, |ui| {
+            for p in msa_core::PerfProfile::ALL {
+                if ui.selectable_label(s.profile == p, label(p)).clicked() && s.profile != p {
+                    cmds.push(format!("rendimiento {}", p.name()));
+                }
+            }
+        });
+        ui.label(RichText::new("Máximo rendimiento: vista previa a 10 FPS, escalado rápido y grabaciones más ligeras. Máxima calidad: escalado de calidad y grabaciones con más bitrate. La vista previa cambia al momento; el escalado y la grabación, al reiniciar el motor.").small().color(nebula::muted()));
+        if s.degraded > 0 {
+            ui.label(RichText::new(if s.degraded == 1 { "Sobrecarga: la vista previa va a 10 FPS hasta que pase" } else { "Sobrecarga: vista previa apagada hasta que pase" }).small().color(nebula::PINK));
+        }
+        ui.add_space(14.0);
+        heading(ui, "Resolución de los lienzos");
+        for (id, size) in &s.canvas_cfg {
+            let running = s.previews.iter().position(|p| p.0 == *id).and_then(|i| s.canvases.get(i)).map(|c| c.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(capitalize(id)).strong());
+                let presets: &[(u32, u32)] = if size.1 > size.0 { &[(1080, 1920), (720, 1280), (1440, 2560)] } else { &[(1920, 1080), (1280, 720), (2560, 1440), (1600, 900)] };
+                egui::ComboBox::from_id_salt(("lienzo", id)).selected_text(format!("{}×{}", size.0, size.1)).show_ui(ui, |ui| {
+                    for &(w, h) in presets {
+                        if ui.selectable_label(*size == (w, h), format!("{w}×{h}")).clicked() && *size != (w, h) {
+                            cmds.push(format!("lienzo {id} {w}x{h}"));
+                        }
+                    }
+                });
+                if running.is_some_and(|r| r != *size) {
+                    ui.label(RichText::new(format!("ahora {}×{}", running.unwrap().0, running.unwrap().1)).small().color(nebula::PINK));
+                }
+            });
+        }
+        ui.label(RichText::new("Las fuentes no se reescalan (usa «Llenar lienzo» en cada una). Para emitir a menos calidad en un PC modesto es mejor bajar la resolución de cada destino.").small().color(nebula::muted()));
+        if s.canvas_cfg.iter().any(|(id, size)| s.previews.iter().position(|p| p.0 == *id).and_then(|i| s.canvases.get(i)).is_some_and(|c| c.0 != *size)) {
+            let busy = s.dests.iter().any(|d| d.2);
+            if ui.add_enabled(!busy, egui::Button::new("Aplicar la resolución ahora")).on_disabled_hover_text("Para antes las emisiones y grabaciones").clicked() {
+                cmds.push("reiniciar-motor".into());
+            }
+        }
+        ui.add_space(14.0);
+        heading(ui, "Límite de subida");
+        ui.horizontal(|ui| {
+            if self.upload_edit == 0 {
+                self.upload_edit = s.upload_kbps;
+            }
+            ui.add(egui::DragValue::new(&mut self.upload_edit).range(0..=1_000_000).speed(50.0).suffix(" kbps"));
+            if ui.add_enabled(self.upload_edit != s.upload_kbps, egui::Button::new("Usar")).clicked() {
+                cmds.push(format!("subida {}", self.upload_edit));
+            }
+            if s.upload_kbps > 0 && ui.button("Sin límite").clicked() {
+                self.upload_edit = 0;
+                cmds.push("subida 0".into());
+            }
+        });
+        ui.label(RichText::new("0 = sin límite. Si la suma de las emisiones (vídeo y audio) lo pasa, se baja antes el bitrate de las de menos prioridad (en la ventana de cada destino). Pon algo menos de lo que da tu conexión.").small().color(nebula::muted()));
         ui.add_space(14.0);
         heading(ui, "Vista previa");
         let mut on = !s.preview_off;
@@ -3517,6 +5033,134 @@ impl Edit {
             cmds.push(format!("vista-previa {}", if on { "si" } else { "no" }));
         }
         ui.label(RichText::new("Con el juego delante y la app sin verse, se pausa sola (modo gaming).").small().color(nebula::muted()));
+    }
+
+    /// Carga la contraseña del control remoto (o crea una); si no se puede, lo deja apagado.
+    fn set_remote_password(&mut self, regenerate: bool) {
+        match crate::remote::password(regenerate) {
+            Ok(p) => (self.remote_pw, self.remote_err) = (p, None),
+            Err(e) => (self.remote_on, self.remote_err) = (false, Some(e)),
+        }
+    }
+
+    fn remote_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Controla la app desde un Stream Deck, un bot o el móvil: un servidor WebSocket con contraseña. Desde fuera solo se puede cambiar de escena, emitir, grabar, silenciar y guardar el replay; nunca tocar destinos ni claves. Protocolo: docs/control-remoto.md.").small().color(nebula::muted()));
+        ui.add_space(8.0);
+        if ui.checkbox(&mut self.remote_on, "Activar el control remoto").changed() && self.remote_on {
+            self.set_remote_password(false);
+        }
+        ui.add_enabled_ui(self.remote_on, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Puerto");
+                ui.add(egui::DragValue::new(&mut self.remote_port).range(1024..=65535));
+            });
+            ui.checkbox(&mut self.remote_lan, "Permitir desde la red local").on_hover_text("Escucha en todas las redes de este PC (0.0.0.0) y no solo en 127.0.0.1");
+            if self.remote_lan {
+                ui.label(RichText::new("Cualquier aparato de tu red (o de la wifi en la que estés) puede intentar entrar: solo lo para la contraseña, y lo que se manda no va cifrado. Úsalo solo en redes de confianza; Windows puede pedir permiso en el firewall.").small().color(nebula::YELLOW));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Contraseña");
+                let shown = if self.remote_show_pw { self.remote_pw.clone() } else { "•".repeat(self.remote_pw.chars().count()) };
+                ui.label(RichText::new(shown).monospace());
+                ui.toggle_value(&mut self.remote_show_pw, "Mostrar");
+                if ui.button("Copiar").clicked() {
+                    ui.ctx().copy_text(self.remote_pw.clone());
+                }
+                if ui.button("Generar otra").on_hover_text("Las conexiones abiertas se cierran y habrá que escribir la nueva").clicked() {
+                    self.set_remote_password(true);
+                }
+            });
+            ui.add_space(10.0);
+            heading(ui, "Desde el móvil");
+            let port = self.remote_port;
+            if self.remote_lan {
+                let ip = self.lan_ip.get_or_insert_with(crate::remote::lan_ip);
+                ui.label(format!("Con el móvil en la misma wifi, abre http://{ip}:{port} en su navegador y escribe la contraseña: tendrás botones de escenas, emitir, grabar, silenciar y replay."));
+            } else {
+                ui.label(format!("Ahora solo acepta conexiones de este PC (ws://127.0.0.1:{port}). Para usarlo desde el móvil activa «Permitir desde la red local»."));
+            }
+        });
+        if let Some(e) = &self.remote_err {
+            ui.label(RichText::new(e).small().color(nebula::PINK));
+        }
+    }
+
+    /// Abre la ventana del panel `i` (si no lo está ya).
+    fn open_panel(&mut self, i: usize) {
+        let Some(p) = self.web_panels.get_mut(i) else { return };
+        if self.open_panels.iter().any(|o| o.0 == p.name) {
+            return;
+        }
+        match web::Panel::open(&p.name, &p.url, p.rect) {
+            Ok(h) => {
+                p.open = true;
+                self.open_panels.push((p.name.clone(), h));
+            }
+            Err(e) => log::warn!("no se pudo abrir el panel «{}»: {e}", p.name),
+        }
+    }
+
+    /// Recoge la posición de los paneles abiertos y quita los que el usuario cerró.
+    fn sync_panels(&mut self) {
+        let panels = &mut self.web_panels;
+        self.open_panels.retain(|(name, h)| {
+            if let Some(p) = panels.iter_mut().find(|p| &p.name == name) {
+                p.rect = h.rect();
+                p.open &= !h.closed();
+            }
+            !h.closed()
+        });
+    }
+
+    fn panels_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Páginas en su propia ventana, para usarlas con el ratón: la actividad de Streamlabs o StreamElements, un chat, una encuesta… Sin descargas, ventanas emergentes ni permisos (cámara, micrófono…). Se recuerdan su tamaño y su posición.").small().color(nebula::muted()));
+        ui.add_space(8.0);
+        let (mut toggle, mut remove) = (None, None);
+        for (i, p) in self.web_panels.iter().enumerate() {
+            // solo el dominio: la dirección de estos paneles suele llevar un token
+            let host = p.url.split_once("://").map_or("", |(_, r)| r).split(['/', '?', '#']).next().unwrap_or("");
+            let open = self.open_panels.iter().any(|o| o.0 == p.name);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&p.name).strong());
+                ui.label(RichText::new(host).small().color(nebula::muted()));
+                if ui.button(if open { "Cerrar" } else { "Abrir" }).clicked() {
+                    toggle = Some(i);
+                }
+                if ui.small_button("Quitar").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = toggle {
+            let name = self.web_panels[i].name.clone();
+            match self.open_panels.iter().position(|o| o.0 == name) {
+                Some(j) => {
+                    let (_, h) = self.open_panels.remove(j);
+                    self.web_panels[i].rect = h.rect();
+                    self.web_panels[i].open = false;
+                }
+                None => self.open_panel(i),
+            }
+        }
+        if let Some(i) = remove {
+            let name = self.web_panels.remove(i).name;
+            self.open_panels.retain(|o| o.0 != name);
+        }
+        ui.add_space(10.0);
+        heading(ui, "Añadir panel web");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.panel_name).hint_text("nombre").desired_width(140.0));
+            // oculta: si se está emitiendo la pantalla, el token de la URL no sale en directo
+            ui.add(egui::TextEdit::singleline(&mut self.panel_url).hint_text("https://…").password(true).desired_width(280.0));
+        });
+        let name = self.panel_name.trim().to_string();
+        let url = self.panel_url.trim().to_string();
+        let ok = !name.is_empty() && !self.web_panels.iter().any(|p| p.name == name) && (url.starts_with("https://") || url.starts_with("http://"));
+        if ui.add_enabled(ok, egui::Button::new("Añadir panel web")).on_disabled_hover_text("Pon un nombre que no exista y una dirección http(s)://").clicked() {
+            self.web_panels.push(WebPanel { name, url, rect: [0; 4], open: false });
+            (self.panel_name, self.panel_url) = (String::new(), String::new());
+            self.open_panel(self.web_panels.len() - 1);
+        }
     }
 
     fn style_ui(&mut self, ui: &mut egui::Ui) {
@@ -3586,23 +5230,31 @@ impl Edit {
                             cmds.push(format!("auto-quitar {}", a.name));
                         }
                         if ui.small_button("Editar").clicked() {
-                            let (when, app, minutes) = match &a.when {
-                                msa_core::Trigger::Opens { app } => (0, app.clone(), 5),
-                                msa_core::Trigger::Closes { app } => (1, app.clone(), 5),
-                                msa_core::Trigger::Focused { app } => (2, app.clone(), 5),
-                                msa_core::Trigger::StreamStarts => (3, String::new(), 5),
-                                msa_core::Trigger::StreamEnds => (4, String::new(), 5),
-                                msa_core::Trigger::Every { minutes } => (5, String::new(), *minutes),
-                            };
-                            let actions = a.actions.iter().map(|c| (7, c.clone(), 1)).collect();
-                            self.auto_form = AutoForm { name: a.name.clone(), when, app, minutes, actions };
+                            self.auto_form = AutoForm::from(a);
                         }
                     });
                 });
-                ui.label(RichText::new(format!("{}: {}", auto_when_label(&a.when), a.actions.join(" · "))).small().color(nebula::muted()));
+                let cond = a.conditions.as_ref().map_or(String::new(), |c| format!(" (si {})", c.text()));
+                ui.label(RichText::new(format!("{}{cond}: {}", auto_when_label(&a.when), a.actions.join(" · "))).small().color(nebula::muted()));
             });
             ui.add_space(6.0);
         }
+        ui.horizontal(|ui| {
+            // MAC-11: compartirlas entre equipos o con amigos
+            if ui.add_enabled(!s.automations.is_empty(), egui::Button::new("Exportar…")).on_hover_text("Guarda todas en un archivo .json").clicked()
+                && let Some(p) = save_file("Automatizaciones\0*.json\0\0", "automatizaciones.json", "json")
+            {
+                match std::fs::write(&p, msa_core::automations_to_json(&s.automations)) {
+                    Ok(()) => log::info!("Automatizaciones exportadas a {p}"),
+                    Err(e) => log::warn!("no se pudo escribir {p}: {e}"),
+                }
+            }
+            if ui.button("Importar…").on_hover_text("Añade las de un archivo .json; una con el mismo nombre reemplaza a la de aquí (Deshacer lo revierte)").clicked()
+                && let Some(p) = pick_file("Automatizaciones\0*.json\0\0")
+            {
+                cmds.push(format!("auto-importar {p}"));
+            }
+        });
         ui.add_space(8.0);
         heading(ui, "Nueva automatización (con el mismo nombre, se reemplaza)");
         let apps: Vec<String> = {
@@ -3613,7 +5265,7 @@ impl Edit {
         };
         let f = &mut self.auto_form;
         if f.minutes == 0 {
-            f.minutes = 30;
+            (f.minutes, f.percent, f.secs) = (30, 90, 10);
         }
         egui::Grid::new("auto-form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Nombre");
@@ -3635,7 +5287,73 @@ impl Edit {
                     ui.add(egui::TextEdit::singleline(&mut f.app).hint_text("o escríbelo: osu!.exe").desired_width(140.0));
                 } else if f.when == 5 {
                     ui.add(egui::DragValue::new(&mut f.minutes).range(1..=1440).suffix(" min"));
+                } else if (6..=8).contains(&f.when) {
+                    let shown = if f.app.is_empty() { "cualquiera".to_string() } else { f.app.clone() };
+                    egui::ComboBox::from_id_salt("auto-destino").selected_text(shown).width(180.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.app, String::new(), "cualquiera");
+                        for d in &s.dests {
+                            ui.selectable_value(&mut f.app, d.0.clone(), &d.0);
+                        }
+                    });
+                } else if f.when == 9 || f.when == 10 {
+                    ui.add(egui::DragValue::new(&mut f.percent).range(1..=100).suffix(" %"));
+                    ui.label("durante");
+                    ui.add(egui::DragValue::new(&mut f.secs).range(1..=3600).suffix(" s"));
+                } else if f.when == 11 {
+                    ui.add(egui::DragValue::new(&mut f.percent).range(1..=240).suffix(" FPS"));
                 }
+            });
+            ui.end_row();
+            ui.label("Solo si");
+            ui.vertical(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut f.cond).hint_text("siempre (sin condiciones)").desired_width(420.0));
+                if let Err(e) = msa_core::Cond::parse(&f.cond).map(drop).or_else(|e| if f.cond.trim().is_empty() { Ok(()) } else { Err(e) }) {
+                    ui.label(RichText::new(e).small().color(Color32::LIGHT_RED));
+                }
+                ui.horizontal(|ui| {
+                    let c = &mut f.add_if;
+                    if !f.cond.trim().is_empty() {
+                        egui::ComboBox::from_id_salt("auto-une").selected_text(if c.3 { "o" } else { "y" }).width(44.0).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut c.3, false, "y");
+                            ui.selectable_value(&mut c.3, true, "o");
+                        });
+                    }
+                    ui.checkbox(&mut c.2, "no");
+                    egui::ComboBox::from_id_salt("auto-si").selected_text(AUTO_IF[c.0].0).width(170.0).show_ui(ui, |ui| {
+                        for (i, (label, _)) in AUTO_IF.iter().enumerate() {
+                            if ui.selectable_value(&mut c.0, i, *label).clicked() {
+                                c.1.clear();
+                            }
+                        }
+                    });
+                    match AUTO_IF[c.0].1 {
+                        "abierto" | "delante" => {
+                            egui::ComboBox::from_id_salt("auto-si-app").selected_text(if c.1.is_empty() { "programa…" } else { c.1.as_str() }).width(150.0).show_ui(ui, |ui| {
+                                for a in &apps {
+                                    ui.selectable_value(&mut c.1, a.clone(), a);
+                                }
+                            });
+                        }
+                        "escena" => {
+                            egui::ComboBox::from_id_salt("auto-si-escena").selected_text(if c.1.is_empty() { "escena…" } else { c.1.as_str() }).width(150.0).show_ui(ui, |ui| {
+                                for sc in &s.scenes {
+                                    ui.selectable_value(&mut c.1, sc.clone(), sc);
+                                }
+                            });
+                        }
+                        "hora" => {
+                            ui.add(egui::TextEdit::singleline(&mut c.1).hint_text("18:00-23:30").desired_width(100.0));
+                        }
+                        _ => {}
+                    }
+                    let needs = matches!(AUTO_IF[c.0].1, "abierto" | "delante" | "escena" | "hora");
+                    if ui.add_enabled(!needs || !c.1.trim().is_empty(), egui::Button::new("+ Añadir condición")).clicked() {
+                        let piece = format!("{}{} {}", if c.2 { "no " } else { "" }, AUTO_IF[c.0].1, c.1.trim()).trim_end().to_string();
+                        f.cond = if f.cond.trim().is_empty() { piece } else { format!("{} {} {piece}", f.cond.trim(), if c.3 { "o" } else { "y" }) };
+                        c.1.clear();
+                    }
+                });
+                ui.label(RichText::new("«y» va antes que «o»; usa paréntesis para cambiarlo: (abierto osu!.exe o delante osu!.exe) y en-directo").small().color(nebula::muted()));
             });
             ui.end_row();
         });
@@ -3730,7 +5448,8 @@ impl Edit {
         heading(ui, "Atajos globales");
         ui.label(RichText::new("Funcionan aunque estés en el juego.").small().color(nebula::muted()));
         ui.add_space(4.0);
-        let mut actions: Vec<(String, String)> = vec![("Iniciar todo".into(), "iniciar todo".into()), ("Parar todo".into(), "parar todo".into()), ("Guardar replay".into(), "guardar".into())];
+        let mut actions: Vec<(String, String)> = vec![("Iniciar todo".into(), "iniciar todo".into()), ("Parar todo".into(), "parar todo".into()), ("Guardar replay".into(), "guardar".into()), ("Repetir la jugada en el directo".into(), "repetir".into()), ("Marcador en la grabación".into(), "marcador".into()), ("Pausar grabación".into(), "pausar".into()), ("Reanudar grabación".into(), "reanudar".into())];
+        actions.push(("Transición ya (modo estudio)".into(), "transicion-ya".into()));
         if let Some(mic) = s.audio.iter().find(|a| a.id.contains("mic")) {
             actions.push((format!("Silenciar o activar «{}»", mic.id), format!("silenciar {}", mic.id)));
         }
@@ -3837,24 +5556,38 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, ACCENT_KEY, &self.edit.accent);
         eframe::set_value(storage, THEME_KEY, &self.edit.theme);
-        eframe::set_value(storage, OFF_DESTS_KEY, &self.edit.off_dests);
+        // ya pasados a la configuración: no se vuelven a aplicar al abrir
+        eframe::set_value(storage, OFF_DESTS_KEY, &std::collections::BTreeSet::<String>::new());
         eframe::set_value(storage, DOCK_H_KEY, &self.edit.dock_h);
         eframe::set_value(storage, WIZARD_KEY, &self.edit.wizard_seen);
+        eframe::set_value(storage, SAFE_KEY, &self.edit.safe_areas);
+        eframe::set_value(storage, UPDATES_KEY, &self.edit.no_updates);
+        eframe::set_value(storage, REMOTE_KEY, &(self.edit.remote_on, self.edit.remote_port, self.edit.remote_lan));
+        self.edit.sync_panels();
+        eframe::set_value(storage, PANELS_KEY, &self.edit.web_panels);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.toasts(ctx);
+        self.sync_remote();
+        self.edit.sync_panels();
+
         // las imágenes nuevas de la vista previa se sacan con el candado un instante y se convierten sin él:
         // el motor también lo necesita y no puede esperar a que se pasen ~1 M de píxeles
-        let (fresh, gaming) = {
+        let (fresh, gaming, thumbs) = {
             let mut s = self.shared.lock().unwrap();
             s.preview_want = std::mem::take(&mut self.edit.want);
+
             if self.edit.studio && self.edit.preview_scene.is_empty() {
                 // al entrar en modo estudio se prepara una copia de lo que está al aire, como en OBS
                 self.edit.preview_scene = s.scene.clone();
             }
             s.studio = self.edit.studio.then(|| self.edit.preview_scene.clone());
+            // los apagados vienen de la configuración; el clic se ve ya (se copia solo cuando el motor cambia)
+            if s.off_dests != self.edit.off_seen {
+                (self.edit.off_seen, self.edit.off_dests) = (s.off_dests.clone(), s.off_dests.clone());
+            }
             let (textures, studio_textures) = (&self.textures, &self.studio_textures);
             let fresh_of = |list: &mut Vec<Preview>, have: &[(TextureHandle, u64)], studio: bool| -> Vec<_> {
                 list.iter_mut()
@@ -3868,8 +5601,30 @@ impl eframe::App for App {
             if s.studio_previews.is_empty() {
                 self.studio_textures.clear();
             }
-            (fresh, s.gaming)
+            s.multiview = self.edit.multiview;
+            let have = &self.thumb_textures;
+            let thumbs: Vec<Preview> = s.thumbs.iter_mut().filter(|t| !t.2.is_empty() && have.get(&t.0).is_none_or(|h| h.1 != t.3)).map(|t| (t.0.clone(), t.1, std::mem::take(&mut t.2), t.3)).collect();
+            if s.thumbs.is_empty() {
+                self.thumb_textures.clear();
+            }
+            (fresh, s.gaming, thumbs)
         };
+        for (sc, size, bgra, seq) in thumbs {
+            if bgra.len() != size.0 as usize * size.1 as usize * 4 {
+                continue;
+            }
+            let img = ColorImage::new([size.0 as usize, size.1 as usize], bgra.as_chunks::<4>().0.iter().map(|p| Color32::from_rgb(p[2], p[1], p[0])).collect());
+            match self.thumb_textures.get_mut(&sc) {
+                Some(t) => {
+                    t.0.set(img, TextureOptions::LINEAR);
+                    t.1 = seq;
+                }
+                None => {
+                    let t = ctx.load_texture(format!("miniatura-{sc}"), img, TextureOptions::LINEAR);
+                    self.thumb_textures.insert(sc, (t, seq));
+                }
+            }
+        }
         // modo gaming: dos veces por segundo basta para la barra de estado; si no, al ritmo de la vista previa
         ctx.request_repaint_after(Duration::from_millis(if gaming { 500 } else { 1000 / crate::PREVIEW_FPS as u64 }));
         for (studio, i, label, size, bgra, seq) in fresh {
@@ -3922,6 +5677,9 @@ impl eframe::App for App {
                 if let Some(t) = rec_since {
                     pill(ui, format!("REC {}", elapsed(t)), nebula::text(), nebula::surface(), Some(nebula::LIVE));
                 }
+                if s.rec_paused {
+                    pill(ui, "PAUSA".into(), nebula::YELLOW, nebula::surface(), Some(nebula::YELLOW));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, Icon::Gear, nebula::muted(), "Ajustes").clicked() {
                         v.edit.settings_open = true;
@@ -3935,11 +5693,17 @@ impl eframe::App for App {
                     if ui.selectable_label(v.edit.chat_open, "Chat").on_hover_text("Chat de tus canales, en una ventana que puedes llevar a otro monitor").clicked() {
                         v.edit.chat_open = !v.edit.chat_open;
                     }
+                    if ui.selectable_label(v.edit.multiview, "Multiview").on_hover_text("Vista previa, programa y todas las escenas en una ventana; clic en una escena la prepara (o la pone al aire sin modo estudio), doble clic al aire").clicked() {
+                        v.edit.multiview = !v.edit.multiview;
+                    }
                     ui.add_space(6.0);
                     if ui.selectable_label(v.edit.studio, "Modo estudio").on_hover_text("Prepara una escena en la vista previa sin que salga al aire; «Transición» la manda").clicked() {
                         v.edit.studio = !v.edit.studio;
                         v.edit.preview_scene.clear();
                         v.edit.sel = None;
+                    }
+                    if s.canvases.iter().any(|(c, _)| c.1 > c.0) {
+                        ui.toggle_value(&mut v.edit.safe_areas, "Áreas seguras").on_hover_text("Marca en el lienzo vertical lo que tapan los botones y textos de TikTok, Reels y Shorts");
                     }
                     ui.toggle_value(&mut v.edit.one_to_one, "1:1").on_hover_text("Tamaño real: cada píxel del directo es un píxel de tu pantalla");
                     // los lienzos, de derecha a izquierda: pulsar uno lo muestra solo; otra vez, todos
@@ -3956,6 +5720,16 @@ impl eframe::App for App {
                 });
             });
         });
+        if crate::crash::SAFE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            egui::Panel::top("modo-seguro").frame(egui::Frame::new().fill(nebula::raised()).inner_margin(egui::Margin::symmetric(14, 6)).stroke(egui::Stroke::new(1.0, nebula::YELLOW.gamma_multiply(0.7)))).show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("La app se cerró de forma inesperada la última vez: se abrió sin fuentes. Pulsa «Cargar fuentes» para volver a la normalidad.").color(nebula::text()));
+                    if ui.button("Cargar fuentes").on_hover_text("Abre las capturas, la webcam, las páginas y los vídeos de las escenas").clicked() {
+                        v.cmds.push("cargar-fuentes".into());
+                    }
+                });
+            });
+        }
         egui::Panel::bottom("estado").frame(egui::Frame::new().fill(nebula::bg()).inner_margin(egui::Margin::symmetric(14, 4))).show(root, |ui| status_bar(ui, &s));
         let starting = self.started.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1);
         let dock_h = v.edit.dock_h.clamp(220.0, 700.0);
@@ -3989,6 +5763,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(nebula::bg()).inner_margin(egui::Margin::symmetric(16, 12))).show(root, |ui| v.preview(ui));
         v.windows(ctx);
+        self.multiview_window(ctx, &s, &mut cmds);
         drop(s);
         self.projector(ctx);
         for c in cmds {
@@ -3998,8 +5773,63 @@ impl eframe::App for App {
 }
 
 
+/// Márgenes (arriba, abajo, izquierda, derecha) que tapan las apps verticales, en fracción del lienzo: los mayores de
+/// TikTok, Reels y Shorts sobre 1080×1920 (cabecera ~160 px, descripción y botones ~480 px abajo, iconos ~150 px a la derecha).
+const SAFE_MARGINS: [f32; 4] = [160.0 / 1920.0, 480.0 / 1920.0, 60.0 / 1080.0, 150.0 / 1080.0];
+
+/// Oscurece lo que taparía la interfaz de las apps verticales; en un lienzo horizontal no hace nada.
+fn safe_area_overlay(p: &egui::Painter, area: egui::Rect, (w, h): (u32, u32)) {
+    if h <= w {
+        return;
+    }
+    let [t, b, l, r] = SAFE_MARGINS;
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(area.left() + area.width() * l, area.top() + area.height() * t),
+        egui::pos2(area.right() - area.width() * r, area.bottom() - area.height() * b),
+    );
+    let shade = Color32::from_black_alpha(110);
+    p.rect_filled(egui::Rect::from_min_max(area.min, egui::pos2(area.right(), inner.top())), 0.0, shade);
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), inner.bottom()), area.max), 0.0, shade);
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), inner.top()), egui::pos2(inner.left(), inner.bottom())), 0.0, shade);
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(area.right(), inner.bottom())), 0.0, shade);
+    p.rect_stroke(inner, 0.0, egui::Stroke::new(1.0, nebula::cyan().gamma_multiply(0.8)), egui::StrokeKind::Inside);
+    p.text(inner.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, "zona segura", egui::FontId::proportional(11.0), nebula::cyan());
+}
+
 /// El cuadro de Windows para elegir un archivo (`filter`: pares nombre\0patrones\0, acabado en \0\0). Bloquea la ventana mientras está abierto, como en cualquier programa;
 /// el motor sigue emitiendo en su hilo.
+/// Las carpetas e imágenes de una presentación: quitar una, añadir una imagen o la carpeta de una imagen.
+fn slide_list_ui(ui: &mut egui::Ui, paths: &mut Vec<String>) {
+    const FILTER: &str = "Imágenes\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff\0Todos los archivos\0*.*\0\0";
+    let mut remove = None;
+    for (i, p) in paths.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let folder = std::path::Path::new(p).is_dir();
+            let name = std::path::Path::new(p).file_name().map_or(p.clone(), |f| f.to_string_lossy().into_owned());
+            ui.label(RichText::new(if folder { format!("Carpeta {name}") } else { name }).color(nebula::text())).on_hover_text(p);
+            if ui.small_button("Quitar").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        paths.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Añadir imagen…").clicked()
+            && let Some(p) = pick_file(FILTER)
+        {
+            paths.push(p);
+        }
+        if ui.button("Añadir su carpeta…").on_hover_text("Elige una imagen de la carpeta: entra la carpeta entera (y las imágenes que pongas después)").clicked()
+            && let Some(dir) = pick_file(FILTER).and_then(|p| Some(std::path::Path::new(&p).parent()?.to_string_lossy().into_owned()))
+            && !paths.contains(&dir)
+        {
+            paths.push(dir);
+        }
+    });
+}
+
 fn pick_file(filter: &str) -> Option<String> {
     use windows::{
         Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW},
@@ -4019,9 +5849,86 @@ fn pick_file(filter: &str) -> Option<String> {
     unsafe { GetOpenFileNameW(&mut ofn) }.as_bool().then(|| String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]))
 }
 
+/// Gráfica de los últimos minutos (STA-20): CPU y GPU del equipo en %, y FPS del motor respecto a los suyos.
+fn stats_graph(ui: &mut egui::Ui, samples: &[crate::stats::Sample], engine_fps: u32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(640.0), 120.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, nebula::bg());
+    let series: [(&str, Color32, crate::stats::Metric); 3] = [
+        ("CPU del equipo", nebula::cyan(), Box::new(|s| Some(s.cpu_sys))),
+        ("GPU 3D", nebula::accent(), Box::new(|s| s.gpu_3d.map(f64::from))),
+        ("FPS del motor", nebula::GREEN, Box::new(move |s| Some(s.fps * 100.0 / engine_fps.max(1) as f64))),
+    ];
+    let x = |i: usize| rect.left() + rect.width() * i as f32 / 119.0;
+    let y = |v: f64| rect.bottom() - rect.height() * (v.clamp(0.0, 100.0) / 100.0) as f32;
+    let start = 120 - samples.len().min(120);
+    for (_, color, f) in &series {
+        let pts: Vec<egui::Pos2> = samples.iter().enumerate().filter_map(|(i, s)| f(s).map(|v| egui::pos2(x(start + i), y(v)))).collect();
+        if pts.len() > 1 {
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, *color)));
+        }
+    }
+    ui.horizontal(|ui| {
+        for (name, color, _) in &series {
+            ui.label(RichText::new(format!("— {name}")).small().color(*color));
+        }
+        ui.label(RichText::new(if samples.is_empty() { "una muestra cada 5 s; aún no hay".to_string() } else { "0–100 %".to_string() }).small().color(nebula::muted()));
+    });
+}
+
+/// El cuadro de Windows para guardar un archivo, con `name` propuesto (puede ir vacío); `ext` se añade si no se
+/// escribe. Pregunta antes de sobrescribir.
+fn save_file(filter: &str, name: &str, ext: &str) -> Option<String> {
+    use windows::{
+        Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW},
+        core::{PCWSTR, PWSTR},
+    };
+    let mut file = [0u16; 1024];
+    for (d, c) in file.iter_mut().zip(name.encode_utf16()) {
+        *d = c;
+    }
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let ext: Vec<u16> = ext.encode_utf16().chain([0]).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe { GetSaveFileNameW(&mut ofn) }.as_bool().then(|| String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_twitch_account_gets_its_own_id_and_name() {
+        // MUL-19: dos cuentas de Twitch (cada una con su clave, guardada por id) no chocan
+        let mut s = Shared { config_dests: vec![("twitch".into(), "horizontal".into())], ..Default::default() };
+        let mut cmds = Vec::new();
+        assert_eq!(new_dest(&s, "twitch", 0, &mut cmds), "twitch-2");
+        assert_eq!(cmds, ["destino-nuevo twitch-2 horizontal"]);
+        assert_eq!(dest_title("twitch-2", &["horizontal", "vertical"]), "Twitch 2");
+        s.config_dests.push(("twitch-2".into(), "horizontal".into()));
+        assert_eq!(new_dest(&s, "twitch", 0, &mut cmds), "twitch-3");
+    }
+
+    #[test]
+    fn auto_form_builds_events_and_conditions() {
+        let mut f = AutoForm { name: "caida".into(), when: 7, app: "twitch".into(), actions: vec![(0, "pausa".into(), 1)], cond: "en-directo y no escena pausa".into(), ..Default::default() };
+        assert_eq!(f.command().as_deref(), Some("auto caida cuando cae twitch si en-directo y no escena pausa haz escena pausa"));
+        (f.when, f.percent, f.secs, f.cond) = (9, 95, 30, String::new());
+        assert_eq!(f.command().as_deref(), Some("auto caida cuando cpu-alta 95 30 haz escena pausa"));
+        f.cond = "abierto".into();
+        assert!(f.command().is_none(), "condición a medias: no se guarda");
+        // editar vuelve a dar lo mismo
+        let a = msa_core::Automation { name: "x".into(), enabled: true, when: msa_core::Trigger::parse("gpu-alta 90 15").unwrap(), conditions: Some(msa_core::Cond::parse("grabando").unwrap()), actions: vec!["guardar".into()] };
+        assert_eq!(AutoForm::from(&a).command().as_deref(), Some("auto x cuando gpu-alta 90 15 si grabando haz guardar"));
+    }
 
     #[test]
     fn resizes_a_rotated_layer_keeping_the_opposite_corner() {
@@ -4032,6 +5939,22 @@ mod tests {
         // desde una esquina con la proporción fija: 2:1 sigue siendo 2:1
         let r = dragged([0, 0, 200, 100], Some(R | B), egui::vec2(100.0, 0.0), true);
         assert_eq!(r, [0, 0, 300, 150]);
+    }
+
+    #[test]
+    fn warns_before_streaming() {
+        let mut s = Shared { scene: "principal".into(), edit_scene: "principal".into(), fps: (60, 60), ..Default::default() };
+        s.previews = vec![("horizontal".into(), (16, 9), Vec::new(), 0)];
+        s.canvases = vec![((1920, 1080), Vec::new())];
+        s.config_dests = vec![("twitch".into(), "horizontal".into())];
+        s.keyless = vec!["youtube".into()];
+        s.bar.fps = 60;
+        let w = preflight(&s, &Default::default(), &["twitch"]);
+        assert_eq!(w.len(), 2, "{w:?}"); // sin clave y escena vacía
+        // el destino apagado sin clave no avisa; el motor a 40 de 60 FPS sí
+        s.bar.fps = 40;
+        let w = preflight(&s, &["youtube".to_string()].into(), &["twitch"]);
+        assert!(w.len() == 2 && w[1].contains("40 de 60"), "{w:?}");
     }
 
     #[test]
@@ -4053,7 +5976,7 @@ mod tests {
 
     #[test]
     fn builds_the_automation_command() {
-        let mut f = AutoForm { name: "mi osu".into(), when: 0, app: "osu!.exe".into(), minutes: 30, actions: vec![(0, "jugando".into(), 1), (6, String::new(), 3), (1, "mic".into(), 1)] };
+        let mut f = AutoForm { name: "mi osu".into(), when: 0, app: "osu!.exe".into(), minutes: 30, actions: vec![(0, "jugando".into(), 1), (6, String::new(), 3), (1, "mic".into(), 1)], ..Default::default() };
         assert_eq!(f.command().as_deref(), Some("auto mi-osu cuando abre osu!.exe haz escena jugando; esperar 3; mute mic"));
         f.actions[0].1.clear(); // escena sin elegir
         assert_eq!(f.command(), None);

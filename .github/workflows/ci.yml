@@ -1,0 +1,27 @@
+# Compila, pasa clippy y los tests en cada push y pull request.
+# Los tests que necesitan una GPU real o dispositivos van con #[ignore] y aquí no se ejecutan.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+      - name: Compilar en release
+        run: cargo build -p app --release

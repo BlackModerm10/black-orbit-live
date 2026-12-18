@@ -31,7 +31,7 @@ mod filters;
 mod monitor;
 pub use apps::{apps_playing_audio, find_root_process, running_exes};
 pub use drift::{Drift, TARGET_FRAMES};
-pub use filters::Chain;
+pub use filters::{Chain, Ducker};
 pub use monitor::Monitor;
 
 pub const RATE: u32 = 48_000;
@@ -66,7 +66,7 @@ pub fn media_feed() -> Arc<Mutex<VecDeque<f32>>> {
 }
 
 /// Cada 10 ms suma lo que toca de cada archivo (lo que falte, silencio) y lo pasa a la cola de la fuente.
-fn media_loop(buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, filters: &PendingFilters, chain: &mut Chain) {
+fn media_loop(buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, taps: &Taps, chain: &mut Chain) {
     let (start, mut sent) = (std::time::Instant::now(), 0u64);
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(10));
@@ -84,18 +84,41 @@ fn media_loop(buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, filters: &PendingFi
             }
             None => false,
         });
-        if let Some(f) = filters.lock().unwrap().take() {
+        taps.process(chain, &mut mix);
+        push_capped(&mut buf.lock().unwrap(), &mix);
+    }
+}
+
+/// Añade a la cola sin pasar de 1 s: si nadie la lee (aún no empezó la emisión) no se acumula más.
+fn push_capped(b: &mut VecDeque<f32>, samples: &[f32]) {
+    b.extend(samples);
+    let cap_len = RATE as usize * CHANNELS;
+    if b.len() > cap_len {
+        let extra = b.len() - cap_len;
+        b.drain(..extra);
+    }
+}
+
+/// Lo que la app le pasa al hilo de captura de una fuente.
+#[derive(Default)]
+struct Taps {
+    /// Cadena de filtros nueva pendiente de aplicar; el hilo de captura la recoge en el siguiente paquete.
+    filters: Mutex<Option<Vec<msa_core::FilterSlot>>>,
+    /// Copia sin filtros para escuchar la fuente sin ellos (FAU-17); `Some` solo mientras se pide.
+    raw: Mutex<Option<VecDeque<f32>>>,
+}
+
+impl Taps {
+    /// Recoge la cadena nueva si la hay, guarda la copia sin filtros si se pide y filtra `samples`.
+    fn process(&self, chain: &mut Chain, samples: &mut [f32]) {
+        if let Some(f) = self.filters.lock().unwrap().take() {
             *chain = Chain::new(&f);
         }
-        if !chain.is_empty() {
-            chain.process(&mut mix);
+        if let Some(r) = self.raw.lock().unwrap().as_mut() {
+            push_capped(r, samples);
         }
-        let mut b = buf.lock().unwrap();
-        b.extend(&mix);
-        let cap_len = RATE as usize * CHANNELS;
-        if b.len() > cap_len {
-            let extra = b.len() - cap_len;
-            b.drain(..extra);
+        if !chain.is_empty() {
+            chain.process(samples);
         }
     }
 }
@@ -115,8 +138,7 @@ fn target_pid(dev: &Device, exe: &str) -> Option<u32> {
 pub struct Source {
     pub name: String,
     buf: Arc<Mutex<VecDeque<f32>>>,
-    /// Cadena de filtros nueva pendiente de aplicar; el hilo de captura la recoge en el siguiente paquete.
-    filters: Arc<Mutex<Option<Vec<msa_core::Filter>>>>,
+    taps: Arc<Taps>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -127,15 +149,15 @@ impl Source {
         let buf = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let filters = Arc::new(Mutex::new(None));
-        let (b, s, f) = (buf.clone(), stop.clone(), filters.clone());
+        let taps = Arc::new(Taps::default());
+        let (b, s, f) = (buf.clone(), stop.clone(), taps.clone());
         let thread = thread::spawn(move || {
             if let Err(e) = capture_loop(dev, &b, &s, &f, &tx) {
                 let _ = tx.send(Err(e));
             }
         });
         match rx.recv() {
-            Ok(Ok(name)) => Ok(Self { name, buf, filters, stop, thread: Some(thread) }),
+            Ok(Ok(name)) => Ok(Self { name, buf, taps, stop, thread: Some(thread) }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)),
         }
@@ -143,8 +165,16 @@ impl Source {
 }
 
 impl Source {
-    pub fn set_filters(&self, filters: Vec<msa_core::Filter>) {
-        *self.filters.lock().unwrap() = Some(filters);
+    pub fn set_filters(&self, filters: Vec<msa_core::FilterSlot>) {
+        *self.taps.filters.lock().unwrap() = Some(filters);
+    }
+
+    /// Guardar (o dejar de guardar) la copia sin filtros para la escucha.
+    pub fn set_raw(&self, on: bool) {
+        let mut r = self.taps.raw.lock().unwrap();
+        if on != r.is_some() {
+            *r = on.then(VecDeque::new);
+        }
     }
 }
 
@@ -160,14 +190,12 @@ impl Drop for Source {
 /// Cada cuánto se comprueba si la app vigilada se cerró o se abrió.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 
-type PendingFilters = Mutex<Option<Vec<msa_core::Filter>>>;
-
-fn capture_loop(dev: Device, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, filters: &PendingFilters, ready: &mpsc::Sender<Result<String>>) -> Result<()> {
+fn capture_loop(dev: Device, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, taps: &Taps, ready: &mpsc::Sender<Result<String>>) -> Result<()> {
     let mut chain = Chain::new(&[]);
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     if matches!(dev, Device::Media) {
         let _ = ready.send(Ok("vídeos y audios de archivo".into()));
-        media_loop(buf, stop, filters, &mut chain);
+        media_loop(buf, stop, taps, &mut chain);
         return Ok(());
     }
     let watched = match &dev {
@@ -205,7 +233,7 @@ fn capture_loop(dev: Device, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, filt
                 // Windows fija el árbol excluido al abrir: si la app abre procesos después (el navegador de las
                 // capas web) hay que reabrir, o su sonido entraría también por el escritorio (doble)
                 let tree = matches!(dev, Device::DesktopOutput).then(apps::own_descendants);
-                if let Err(e) = unsafe { run(&client, buf, stop, (&mut chain, filters), watched.map(|exe| (&dev, exe, pid)), tree) } {
+                if let Err(e) = unsafe { run(&client, buf, stop, (&mut chain, taps), watched.map(|exe| (&dev, exe, pid)), tree) } {
                     // AUDCLNT_E_DEVICE_INVALIDATED (0x88890004) no trae texto: se muestra el código
                     log::warn!("audio: {name} dejó de responder (código {:#010X}); busco el dispositivo predeterminado", e.code().0);
                     lost = true;
@@ -350,7 +378,7 @@ impl Drop for Client {
 
 /// Lee hasta que se pide parar o, si vigila una app (`watch = (exe, pid con el que se abrió)`),
 /// hasta que esa app pasa a otro proceso, se cierra o se abre.
-unsafe fn run(c: &Client, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, (chain, filters): (&mut Chain, &PendingFilters), watch: Option<(&Device, &str, Option<u32>)>, tree: Option<Vec<u32>>) -> Result<()> {
+unsafe fn run(c: &Client, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, (chain, taps): (&mut Chain, &Taps), watch: Option<(&Device, &str, Option<u32>)>, tree: Option<Vec<u32>>) -> Result<()> {
     let mut last_check = std::time::Instant::now();
     let mut samples = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -391,22 +419,9 @@ unsafe fn run(c: &Client, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, (chain,
                     samples.extend_from_slice(std::slice::from_raw_parts(data as *const f32, n));
                 }
                 c.cap.ReleaseBuffer(frames)?;
-                if let Some(f) = filters.lock().unwrap().take() {
-                    *chain = Chain::new(&f);
-                }
                 // los filtros corren aquí, fuera del reloj de vídeo (RNNoise es lo más caro: ~1 ms por paquete)
-                if !chain.is_empty() {
-                    chain.process(&mut samples);
-                }
-                let mut b = buf.lock().unwrap();
-                b.extend(&samples);
-                // nadie está leyendo (aún no empezó la emisión): no acumular más de 1 s
-                let cap_len = RATE as usize * CHANNELS;
-                if b.len() > cap_len {
-                    let extra = b.len() - cap_len;
-                    b.drain(..extra);
-                }
-                drop(b);
+                taps.process(chain, &mut samples);
+                push_capped(&mut buf.lock().unwrap(), &samples);
             }
         }
     }
@@ -451,20 +466,60 @@ pub struct Mixer {
     pub master_level: f32,
     /// Muestras de la mezcla que pasaron de 0 dBFS y se recortaron (MIX-04).
     pub clipped: u64,
+    /// Solo esta fuente va a la escucha por auriculares (MIX-14); la emisión no cambia.
+    pub solo: Option<usize>,
+    /// Ducking de cada fuente: la fuente que manda y su estado (FAU-09).
+    ducks: Vec<Option<(usize, Ducker)>>,
+    /// Control de deriva de las copias sin filtros (FAU-17).
+    raw_drift: Vec<Drift>,
+    /// Fuentes que se escuchan sin filtros.
+    pub raw_monitor: Vec<bool>,
 }
 
 impl Mixer {
     pub fn new(sources: Vec<(Source, Channel)>) -> Self {
         let n = sources.len();
-        Self { sources, drift: (0..n).map(|_| Drift::default()).collect(), master: 1.0, routes: Vec::new(), peaks: vec![0.0; n], levels: vec![0.0; n], master_level: 0.0, clipped: 0 }
+        Self {
+            sources,
+            drift: (0..n).map(|_| Drift::default()).collect(),
+            master: 1.0,
+            routes: Vec::new(),
+            peaks: vec![0.0; n],
+            levels: vec![0.0; n],
+            master_level: 0.0,
+            clipped: 0,
+            solo: None,
+            ducks: vec![None; n],
+            raw_drift: (0..n).map(|_| Drift::default()).collect(),
+            raw_monitor: vec![false; n],
+        }
     }
 
     pub fn set(&mut self, i: usize, ch: Channel) {
         self.sources[i].1 = ch;
     }
 
-    pub fn set_filters(&self, i: usize, filters: Vec<msa_core::Filter>) {
+    pub fn set_filters(&self, i: usize, filters: Vec<msa_core::FilterSlot>) {
         self.sources[i].0.set_filters(filters);
+    }
+
+    /// La fuente `i` se escucha por auriculares sin sus filtros (la emisión los lleva igual).
+    pub fn set_raw_monitor(&mut self, i: usize, on: bool) {
+        self.raw_monitor[i] = on;
+        self.sources[i].0.set_raw(on);
+    }
+
+    /// Ducking de la fuente `i`: (fuente que manda, umbral, reducción, ataque, liberación). Con los mismos
+    /// valores se conserva el estado, para no dar un salto cada vez que cambia otra cosa.
+    pub fn set_ducking(&mut self, i: usize, duck: Option<(usize, [f32; 4])>) {
+        let same = match (&self.ducks[i], duck) {
+            (Some((t, d)), Some((nt, p))) => *t == nt && d.params == p,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.ducks[i] = duck.map(|(t, [th, red, at, rel])| (t, Ducker::new(th, red, at, rel)));
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -479,21 +534,31 @@ impl Mixer {
     /// Añade a cada `outs[i]` `frames` fotogramas estéreo de su mezcla, en PCM de 16 bits intercalado.
     /// Si alguna fuente va a la escucha, su mezcla (sin el maestro) se añade a `monitor`.
     pub fn pull(&mut self, frames: usize, outs: &mut [Vec<i16>], monitor: &mut Vec<f32>) {
-        let parts: Vec<Vec<f32>> = self
+        let mut parts: Vec<Vec<f32>> = self
             .sources
             .iter()
             .zip(&mut self.drift)
             .map(|((src, ch), d)| d.pull(&mut src.buf.lock().unwrap(), frames, (ch.delay_ms * RATE / 1000) as usize))
             .collect();
+        // sin filtros ni retraso: solo para la escucha
+        let raw: Vec<Option<Vec<f32>>> = self.sources.iter().zip(&mut self.raw_drift).map(|((src, _), d)| src.taps.raw.lock().unwrap().as_mut().map(|b| d.pull(b, frames, 0))).collect();
         let chans: Vec<Channel> = self.sources.iter().map(|(_, c)| *c).collect();
+        duck(&mut parts, &chans, &mut self.ducks);
         let decay = 10f32.powf(-METER_DECAY_DB_PER_S * frames as f32 / RATE as f32 / 20.0);
         // la mezcla con todas las fuentes lleva los medidores; las salidas que excluyen alguna se mezclan aparte
         let all = mix(&parts, &chans, &mut self.peaks, &mut self.levels, decay);
         let only = |keep: &dyn Fn(usize) -> bool| -> Vec<Channel> {
             chans.iter().enumerate().map(|(i, c)| if keep(i) { *c } else { Channel { gain: 0.0, ..*c } }).collect()
         };
-        if chans.iter().any(|c| c.monitor) {
-            monitor.extend(mix_quiet(&parts, &only(&|i| chans[i].monitor)));
+        let heard = |i: usize| self.solo.map_or(chans[i].monitor, |s| s == i);
+        if (0..chans.len()).any(heard) {
+            let mixed = if raw.iter().any(Option::is_some) {
+                let mon: Vec<Vec<f32>> = parts.iter().zip(raw).map(|(p, r)| r.unwrap_or_else(|| p.clone())).collect();
+                mix_quiet(&mon, &only(&heard))
+            } else {
+                mix_quiet(&parts, &only(&heard))
+            };
+            monitor.extend(mixed);
         }
         let mut level = self.master_level * decay;
         for (o, out) in outs.iter_mut().enumerate() {
@@ -516,6 +581,21 @@ impl Mixer {
             }
         }
         self.master_level = level;
+    }
+}
+
+/// Baja cada fuente con ducking según la fuente que la manda, con su volumen (silenciada no baja nada).
+/// Va por orden: una fuente bajada por otra manda ya bajada.
+fn duck(parts: &mut [Vec<f32>], chans: &[Channel], ducks: &mut [Option<(usize, Ducker)>]) {
+    for (i, d) in ducks.iter_mut().enumerate() {
+        if let Some((t, d)) = d
+            && *t != i
+            && *t < parts.len()
+        {
+            let trigger = std::mem::take(&mut parts[*t]);
+            d.process(&trigger, chans[*t].gain, &mut parts[i]);
+            parts[*t] = trigger;
+        }
     }
 }
 
@@ -558,5 +638,16 @@ mod tests {
         assert_eq!(m, vec![0.25, 0.35, 0.25, 0.35]);
         assert_eq!(peaks, vec![0.5, 0.2]);
         assert_eq!(levels, vec![0.25, 0.1]);
+    }
+
+    #[test]
+    fn ducking_in_the_mix_uses_the_other_source() {
+        let voice: Vec<f32> = vec![0.5; 9600];
+        let music: Vec<f32> = vec![0.5; 9600];
+        let mut parts = vec![voice, music];
+        let mut ducks = vec![None, Some((0, Ducker::new(-30.0, 20.0, 1.0, 100.0)))];
+        duck(&mut parts, &[Channel::default(); 2], &mut ducks);
+        assert_eq!(parts[0][9599], 0.5, "la que manda no cambia");
+        assert!((parts[1][9599] - 0.05).abs() < 1e-3, "-20 dB: {}", parts[1][9599]);
     }
 }

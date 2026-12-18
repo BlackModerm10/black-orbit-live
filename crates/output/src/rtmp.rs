@@ -13,6 +13,7 @@ use std::{
 use crate::{
     amf::{self, Amf},
     flv,
+    video::{self, Codec},
 };
 
 /// `rtmp://host[:puerto]/app/clave` o `rtmps://…` (puerto 443 por defecto)
@@ -105,7 +106,9 @@ pub struct Publisher {
     chunk: usize,
     stream_id: u32,
     key: String,
-    params: Option<(Vec<u8>, Vec<u8>)>,
+    codec: Codec,
+    /// La configuración del decodificador ya enviada (avcC, hvcC o av1C).
+    params: Option<Vec<u8>>,
     audio_header_sent: bool,
     buf: Vec<u8>,
 }
@@ -120,8 +123,13 @@ fn at(phase: &str) -> impl FnOnce(io::Error) -> io::Error + '_ {
 }
 
 impl Publisher {
-    /// Conecta, se autentica con la clave y deja la emisión lista para recibir vídeo.
+    /// Conecta, se autentica con la clave y deja la emisión lista para recibir vídeo H.264.
     pub fn connect(url: &str) -> io::Result<Self> {
+        Self::connect_codec(url, Codec::H264)
+    }
+
+    /// Como `connect`; con HEVC o AV1 anuncia el códec en `fourCcList` (Enhanced RTMP) y lo envía así.
+    pub fn connect_codec(url: &str, codec: Codec) -> io::Result<Self> {
         let u = RtmpUrl::parse(url).ok_or_else(|| err("URL no válida (rtmp://servidor/app/clave o rtmps://…)"))?;
         // con tiempos límite: sin red un destino debe fallar (y reconectar) en vez de quedarse colgado
         let addr = std::net::ToSocketAddrs::to_socket_addrs(&(u.host.as_str(), u.port))?
@@ -139,17 +147,21 @@ impl Publisher {
         };
         handshake(&mut sock).map_err(at("handshake RTMP"))?;
 
-        let mut p = Self { sock, chunk: 128, stream_id: 0, key: u.key.clone(), params: None, audio_header_sent: false, buf: Vec::new() };
+        let mut p = Self { sock, chunk: 128, stream_id: 0, key: u.key.clone(), codec, params: None, audio_header_sent: false, buf: Vec::new() };
         let mut rd = ChunkReader::default();
         p.send(CS_CONTROL, SET_CHUNK_SIZE, 0, 0, &4096u32.to_be_bytes())?;
         p.chunk = 4096;
 
-        let connect = Amf::Object(vec![
+        let mut props = vec![
             ("app".into(), Amf::str(&u.app)),
             ("type".into(), Amf::str("nonprivate")),
             ("flashVer".into(), Amf::str("FMLE/3.0 (compatible; FMSc/1.0)")),
             ("tcUrl".into(), Amf::Str(u.tc_url())),
-        ]);
+        ];
+        if let Some(cc) = video::fourcc(codec) {
+            props.push(("fourCcList".into(), Amf::StrictArray(vec![Amf::Str(String::from_utf8_lossy(cc).into_owned())])));
+        }
+        let connect = Amf::Object(props);
         p.command(0, &[Amf::str("connect"), Amf::Number(1.0), connect])?;
         rd.wait_result(&mut p.sock, 1).map_err(at("connect"))?;
 
@@ -204,7 +216,8 @@ impl Publisher {
             ("width".into(), Amf::Number(width as f64)),
             ("height".into(), Amf::Number(height as f64)),
             ("framerate".into(), Amf::Number(fps as f64)),
-            ("videocodecid".into(), Amf::Number(7.0)), // 7 = AVC (H.264)
+            // 7 = AVC (H.264); en Enhanced RTMP, el FourCC como número
+            ("videocodecid".into(), Amf::Number(video::fourcc(self.codec).map_or(7.0, |cc| u32::from_be_bytes(*cc) as f64))),
             ("videodatarate".into(), Amf::Number(kbps as f64)),
             ("audiocodecid".into(), Amf::Number(10.0)), // 10 = AAC
             ("audiosamplerate".into(), Amf::Number(audio_rate as f64)),
@@ -217,25 +230,23 @@ impl Publisher {
         self.send(CS_DATA, DATA_AMF0, self.stream_id, 0, &body)
     }
 
-    /// Envía un fotograma codificado (Annex B). `ts_ms`: instante de presentación en milisegundos.
+    /// Envía un fotograma codificado (Annex B; OBUs en AV1). `ts_ms`: instante de presentación en milisegundos.
     pub fn send_video(&mut self, annexb: &[u8], ts_ms: u32, keyframe: bool) -> io::Result<()> {
-        let nals = flv::nal_units(annexb);
-        let sps = nals.iter().find(|n| flv::nal_type(n) == flv::NAL_SPS);
-        let pps = nals.iter().find(|n| flv::nal_type(n) == flv::NAL_PPS);
-        if let (Some(sps), Some(pps)) = (sps, pps)
-            && self.params.as_ref().is_none_or(|(s, p)| s != sps || p != pps)
+        if keyframe
+            && let Some(rec) = video::config_record(self.codec, annexb)
+            && self.params.as_ref() != Some(&rec)
         {
-            let hdr = flv::avc_sequence_header(sps, pps);
+            let hdr = video::flv_sequence_tag(self.codec, &rec);
             self.send(CS_VIDEO, VIDEO, self.stream_id, ts_ms, &hdr)?;
-            self.params = Some((sps.to_vec(), pps.to_vec()));
+            self.params = Some(rec);
         }
         if self.params.is_none() {
-            return Ok(()); // sin SPS/PPS el receptor no puede decodificar: esperar al primer fotograma clave
+            return Ok(()); // sin parámetros el receptor no puede decodificar: esperar al primer fotograma clave
         }
         if keyframe {
             self.drain()?; // cada 2 s basta
         }
-        let body = flv::avc_frame(&nals, keyframe);
+        let body = video::flv_frame_tag(self.codec, &video::sample(self.codec, annexb), keyframe);
         self.send(CS_VIDEO, VIDEO, self.stream_id, ts_ms, &body)
     }
 

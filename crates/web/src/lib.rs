@@ -5,9 +5,10 @@
 //! premultiplicado, el mismo que usa el compositor de la app.
 
 use std::{
+    cell::RefCell,
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -16,10 +17,14 @@ use std::{
 use capture::WindowCapture;
 use w62::core::Interface as _;
 use webview2_com::{
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CoTaskMemPWSTR, CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DownloadStartingEventHandler, LaunchingExternalUriSchemeEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ScriptDialogOpeningEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_COLOR, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
-        ICoreWebView2Environment3, ICoreWebView2EnvironmentOptions,
+        COREWEBVIEW2_COLOR, COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_18, ICoreWebView2CompositionController,
+        ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment3, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
+        ICoreWebView2Settings4,
     },
 };
 use windows::{
@@ -28,7 +33,7 @@ use windows::{
     System::DispatcherQueueController,
     UI::Composition::{Compositor, Visual},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
@@ -37,11 +42,12 @@ use windows::{
             WinRT::{CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions},
         },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, RegisterClassW, TranslateMessage, WM_QUIT,
-            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect, IDC_ARROW, IsIconic, LoadCursorW, MSG,
+            PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_EXITSIZEMOVE, WM_MOVE,
+            WM_QUIT, WM_SIZE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
     },
-    core::{Interface, w},
+    core::{HSTRING, Interface, w},
 };
 
 /// Página web viva. Al soltarla se cierra el navegador.
@@ -140,6 +146,147 @@ const THROTTLE_JS: &str = r#"(() => {
   window.cancelAnimationFrame = i => { queue.delete(i); };
 })();"#;
 
+/// Navegación permitida: http(s) siempre; `file:` solo si el usuario puso un archivo local (SEG-07).
+/// Así una página de internet no puede abrir archivos del PC ni esquemas como `ms-settings:`.
+fn allowed_nav(uri: &str, initial: &str) -> bool {
+    let scheme = |u: &str| u.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+    matches!(scheme(uri).as_str(), "http" | "https") || (scheme(uri) == "file" && scheme(initial) == "file")
+}
+
+/// Solo el host de una URL, para el log: la ruta y la consulta pueden llevar tokens.
+fn host(uri: &str) -> &str {
+    let rest = uri.split_once("://").map_or("", |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let h = authority.rsplit('@').next().unwrap_or("");
+    if h.is_empty() { "archivo local" } else { h }
+}
+
+fn uri_of(get: impl FnOnce(*mut w62::core::PWSTR) -> w62::core::Result<()>) -> String {
+    let mut p = w62::core::PWSTR::null();
+    if get(&mut p).is_err() {
+        return String::new();
+    }
+    CoTaskMemPWSTR::from(p).to_string()
+}
+
+/// Un overlay no necesita nada del navegador (SEG-07, SEG-11): sin permisos, ventanas, descargas, diálogos,
+/// DevTools, menús, atajos ni autocompletado. Un panel (`menus`) solo añade el menú contextual (copiar, pegar…).
+fn lock_down(wv: &ICoreWebView2, initial: &str, menus: bool) -> w62::core::Result<()> {
+    unsafe {
+        let s = wv.Settings()?;
+        s.SetAreDevToolsEnabled(false)?;
+        s.SetAreDefaultContextMenusEnabled(menus)?;
+
+        // alert/confirm no se pintan ni bloquean: sin Accept en ScriptDialogOpening se dan por cerrados
+        s.SetAreDefaultScriptDialogsEnabled(false)?;
+        if let Ok(s3) = s.cast::<ICoreWebView2Settings3>() {
+            s3.SetAreBrowserAcceleratorKeysEnabled(false)?;
+        }
+        if let Ok(s4) = s.cast::<ICoreWebView2Settings4>() {
+            s4.SetIsPasswordAutosaveEnabled(false)?;
+            s4.SetIsGeneralAutofillEnabled(false)?;
+        }
+        let mut token = 0i64;
+        wv.add_ScriptDialogOpening(&ScriptDialogOpeningEventHandler::create(Box::new(|_, _| Ok(()))), &mut token)?;
+        wv.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                let Some(a) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                a.PermissionKind(&mut kind)?;
+                // la reproducción automática la necesitan las alertas con sonido
+                if kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY {
+                    return Ok(());
+                }
+                a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                log::info!("Web: permiso {} denegado a {}", kind.0, host(&uri_of(|p| a.Uri(p))));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        wv.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                if let Some(a) = args {
+                    a.SetHandled(true)?;
+                    log::info!("Web: ventana emergente bloqueada ({})", host(&uri_of(|p| a.Uri(p))));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let initial = initial.to_string();
+        wv.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(a) = args {
+                    let uri = uri_of(|p| a.Uri(p));
+                    if !allowed_nav(&uri, &initial) {
+                        a.SetCancel(true)?;
+                        log::info!("Web: navegación bloqueada a un esquema no permitido ({})", uri.split(':').next().unwrap_or(""));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        if let Ok(wv4) = wv.cast::<ICoreWebView2_4>() {
+            wv4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetCancel(true)?;
+                        log::info!("Web: descarga cancelada");
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        // los iframes también pueden pedir abrir otra app (ms-settings:, steam:…): nunca
+        if let Ok(wv18) = wv.cast::<ICoreWebView2_18>() {
+            wv18.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Entorno de WebView2 de la app: el mismo para las fuentes y los paneles (con la misma carpeta de datos,
+/// unas opciones distintas harían fallar a los que se abran después).
+fn environment() -> Result<ICoreWebView2Environment, String> {
+    let (tx, rx) = mpsc::channel();
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        Box::new(|handler| unsafe {
+            // los datos del navegador (caché, cookies) van a %LOCALAPPDATA%: la carpeta de la app puede no admitir escritura
+            // (la app se llamaba «multistream»: su carpeta pasa al nombre nuevo y se conservan las sesiones)
+            let dir = std::env::var("LOCALAPPDATA").map(|d| {
+                let (old, new) = (format!("{d}\\multistream"), format!("{d}\\Black Orbit Live"));
+                if std::path::Path::new(&old).exists() && !std::path::Path::new(&new).exists() {
+                    let _ = std::fs::rename(&old, &new);
+                }
+                format!("{new}\\WebView2")
+            }).unwrap_or_default();
+            // las alertas suenan sin que nadie haga clic en la página (como en OBS)
+            let options = CoreWebView2EnvironmentOptions::default();
+            // y la ventana fuera de pantalla no cuenta como tapada (si no, Chromium deja de pintar la página)
+            options.set_additional_browser_arguments("--autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows".into());
+            let options: ICoreWebView2EnvironmentOptions = options.into();
+            CreateCoreWebView2EnvironmentWithOptions(w62::core::PCWSTR::null(), &w62::core::HSTRING::from(dir), &options, &handler).map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |code, env| {
+            code?;
+            let _ = tx.send(env);
+            Ok(())
+        }),
+    )
+    .map_err(|e| format!("WebView2 no arranca ({e:?}): ¿está instalado el runtime de WebView2?"))?;
+    rx.recv().ok().flatten().ok_or_else(|| "WebView2 no devolvió un entorno".to_string())
+}
+
 fn open(device: &ID3D11Device, url: &str, (w, h): (u32, u32), max_fps: u32, count: Arc<AtomicU32>, mut on_frame: impl FnMut(&ID3D11Texture2D) + Send + 'static) -> Result<Alive, String> {
     let err = |what: &'static str| move |e: windows::core::Error| format!("{what}: {}", e.message());
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(err("COM"))?;
@@ -160,35 +307,7 @@ fn open(device: &ID3D11Device, url: &str, (w, h): (u32, u32), max_fps: u32, coun
     let root = compositor.CreateContainerVisual().map_err(err("visual"))?;
     root.SetSize(Vector2 { x: w as f32, y: h as f32 }).map_err(err("visual"))?;
 
-    let env = {
-        let (tx, rx) = mpsc::channel();
-        CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-            Box::new(|handler| unsafe {
-                // los datos del navegador (caché, cookies) van a %LOCALAPPDATA%: la carpeta de la app puede no admitir escritura
-                // (la app se llamaba «multistream»: su carpeta pasa al nombre nuevo y se conservan las sesiones)
-                let dir = std::env::var("LOCALAPPDATA").map(|d| {
-                    let (old, new) = (format!("{d}\\multistream"), format!("{d}\\Black Orbit Live"));
-                    if std::path::Path::new(&old).exists() && !std::path::Path::new(&new).exists() {
-                        let _ = std::fs::rename(&old, &new);
-                    }
-                    format!("{new}\\WebView2")
-                }).unwrap_or_default();
-                // las alertas suenan sin que nadie haga clic en la página (como en OBS)
-                let options = CoreWebView2EnvironmentOptions::default();
-                // y la ventana fuera de pantalla no cuenta como tapada (si no, Chromium deja de pintar la página)
-                options.set_additional_browser_arguments("--autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows".into());
-                let options: ICoreWebView2EnvironmentOptions = options.into();
-                CreateCoreWebView2EnvironmentWithOptions(w62::core::PCWSTR::null(), &w62::core::HSTRING::from(dir), &options, &handler).map_err(webview2_com::Error::WindowsError)
-            }),
-            Box::new(move |code, env| {
-                code?;
-                let _ = tx.send(env);
-                Ok(())
-            }),
-        )
-        .map_err(|e| format!("WebView2 no arranca ({e:?}): ¿está instalado el runtime de WebView2?"))?;
-        rx.recv().ok().flatten().ok_or("WebView2 no devolvió un entorno")?
-    };
+    let env = environment()?;
     let env3: ICoreWebView2Environment3 = env.cast().map_err(|e| format!("WebView2 demasiado antiguo: {}", e.message()))?;
     let host62 = w62::Win32::Foundation::HWND(host.0);
     let controller = {
@@ -217,6 +336,7 @@ fn open(device: &ID3D11Device, url: &str, (w, h): (u32, u32), max_fps: u32, coun
         c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 }).map_err(|e| e.message())?;
         // la página anima al ritmo del monitor (180 Hz → ~19 % de GPU con un overlay); el directo no necesita más de WEB_FPS
         let wv = c.CoreWebView2().map_err(|e| e.message())?;
+        lock_down(&wv, url, false).map_err(|e| format!("WebView2: {}", e.message()))?;
         let js = THROTTLE_JS.replace("FPS", &web_fps(max_fps).to_string());
         wv.AddScriptToExecuteOnDocumentCreated(&w62::core::HSTRING::from(js), None::<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>)
             .map_err(|e| format!("WebView2: {}", e.message()))?;
@@ -231,4 +351,215 @@ fn open(device: &ID3D11Device, url: &str, (w, h): (u32, u32), max_fps: u32, coun
     })
     .map_err(err("captura del visual"))?;
     Ok(Alive { _queue: queue, _controller: controller, _capture: capture, host })
+}
+
+/// Panel web interactivo en su propia ventana (PAN-16): la actividad de Streamlabs o StreamElements, un chat…
+/// Es un WebView2 normal (con ratón y teclado), con los mismos candados que las fuentes salvo el menú contextual.
+/// Al soltarlo se cierra la ventana.
+pub struct Panel {
+    thread_id: u32,
+    quit: Arc<AtomicBool>,
+    rect: Arc<Mutex<[i32; 4]>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Panel {
+    /// Abre la ventana en otro hilo sin esperar a la página; `rect` = x, y, ancho, alto (todo 0 = donde diga Windows).
+    /// Si WebView2 falla se ve en el log y `closed()` pasa a ser cierto.
+    pub fn open(title: &str, url: &str, rect: [i32; 4]) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let (quit, shared) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(rect)));
+        let (q, r, title, url) = (quit.clone(), shared.clone(), title.to_string(), url.to_string());
+        let thread = thread::Builder::new()
+            .name("panel-web".into())
+            .spawn(move || {
+                let mut msg = MSG::default();
+                // crea la cola de mensajes del hilo antes de dar su id: así no se pierde un cierre temprano
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    let _ = tx.send(GetCurrentThreadId());
+                }
+                let hwnd = match open_panel(&title, &url, rect, r) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        log::warn!("Panel «{title}»: {e}");
+                        return;
+                    }
+                };
+                // la espera a WebView2 también reparte mensajes: un cierre pedido entonces queda en `quit`
+                while !q.load(Ordering::Relaxed) && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    if msg.hwnd.is_invalid() && msg.message == WM_CLOSE {
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let thread_id = rx.recv().map_err(|_| "el hilo del panel terminó sin responder".to_string())?;
+        Ok(Self { thread_id, quit, rect: shared, thread: Some(thread) })
+    }
+
+    /// Posición y tamaño de la ventana (x, y, ancho, alto) la última vez que se movió.
+    pub fn rect(&self) -> [i32; 4] {
+        *self.rect.lock().unwrap()
+    }
+
+    /// La cerró el usuario (o no se pudo abrir).
+    pub fn closed(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Relaxed);
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Lo que necesita el procedimiento de la ventana del panel (una por hilo).
+struct PanelSlot {
+    controller: Option<ICoreWebView2Controller>,
+    rect: Arc<Mutex<[i32; 4]>>,
+}
+
+thread_local! {
+    static PANEL: RefCell<Option<PanelSlot>> = const { RefCell::new(None) };
+}
+
+fn panel_controller() -> Option<ICoreWebView2Controller> {
+    PANEL.with(|p| p.borrow().as_ref().and_then(|s| s.controller.clone()))
+}
+
+fn client_rect(hwnd: HWND) -> w62::Win32::Foundation::RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    w62::Win32::Foundation::RECT { left: 0, top: 0, right: r.right, bottom: r.bottom }
+}
+
+fn remember_rect(hwnd: HWND) {
+    let mut r = RECT::default();
+    // minimizada, la posición es la de fuera de pantalla: se guarda la de antes
+    if unsafe { IsIconic(hwnd) }.as_bool() || unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return;
+    }
+    PANEL.with(|p| {
+        if let Some(s) = p.borrow().as_ref() {
+            *s.rect.lock().unwrap() = [r.left, r.top, r.right - r.left, r.bottom - r.top];
+        }
+    });
+}
+
+extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            if let Some(c) = panel_controller() {
+                unsafe {
+                    let _ = c.SetBounds(client_rect(hwnd));
+                }
+            }
+        }
+        WM_MOVE => {
+            if let Some(c) = panel_controller() {
+                unsafe {
+                    let _ = c.NotifyParentWindowPositionChanged();
+                }
+            }
+        }
+        WM_EXITSIZEMOVE => remember_rect(hwnd),
+        WM_DESTROY => {
+            remember_rect(hwnd);
+            if let Some(c) = PANEL.with(|p| p.borrow_mut().take()).and_then(|s| s.controller) {
+                unsafe {
+                    let _ = c.Close();
+                }
+            }
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn open_panel(title: &str, url: &str, [x, y, w, h]: [i32; 4], rect: Arc<Mutex<[i32; 4]>>) -> Result<HWND, String> {
+    let err = |what: &'static str| move |e: windows::core::Error| format!("{what}: {}", e.message());
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(err("COM"))?;
+    let hwnd = unsafe {
+        let inst = GetModuleHandleW(None).map_err(err("módulo"))?;
+        let class = WNDCLASSW { lpfnWndProc: Some(panel_proc), hInstance: inst.into(), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), lpszClassName: w!("blackorbit-panel"), ..Default::default() };
+        RegisterClassW(&class); // la segunda vez falla porque ya existe: da igual
+        // shortcut: no se comprueba que la posición guardada siga en alguna pantalla; si se quita un monitor, borrar y añadir el panel
+        let (x, y, w, h) = if w >= 100 && h >= 100 { (x, y, w, h) } else { (CW_USEDEFAULT, CW_USEDEFAULT, 420, 640) };
+        CreateWindowExW(WINDOW_EX_STYLE(0), w!("blackorbit-panel"), &HSTRING::from(format!("{title} · Black Orbit")), WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, y, w, h, None, None, Some(inst.into()), None).map_err(err("ventana del panel"))?
+    };
+    PANEL.with(|p| *p.borrow_mut() = Some(PanelSlot { controller: None, rect }));
+    let env = environment()?;
+    let host62 = w62::Win32::Foundation::HWND(hwnd.0);
+    let controller = {
+        let (tx, rx) = mpsc::channel();
+        CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe { env.CreateCoreWebView2Controller(host62, &handler).map_err(webview2_com::Error::WindowsError) }),
+            Box::new(move |code, c| {
+                code?;
+                let _ = tx.send(c);
+                Ok(())
+            }),
+        )
+        .map_err(|e| format!("WebView2 no crea el navegador: {e:?}"))?;
+        rx.recv().ok().flatten().ok_or("WebView2 no devolvió el navegador")?
+    };
+    unsafe {
+        controller.SetBounds(client_rect(hwnd)).map_err(|e| e.message())?;
+        controller.SetIsVisible(true).map_err(|e| e.message())?;
+        let wv = controller.CoreWebView2().map_err(|e| e.message())?;
+        lock_down(&wv, url, true).map_err(|e| format!("WebView2: {}", e.message()))?;
+        wv.Navigate(&w62::core::HSTRING::from(url)).map_err(|e| format!("no se pudo abrir la página: {}", e.message()))?;
+    }
+    PANEL.with(|p| {
+        if let Some(s) = p.borrow_mut().as_mut() {
+            s.controller = Some(controller);
+        }
+    });
+    Ok(hwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navegacion_solo_web_o_el_archivo_del_usuario() {
+        let web = "https://streamelements.com/overlay/abc?token=x";
+        assert!(allowed_nav("https://otra.com/", web));
+        assert!(allowed_nav("HTTP://a.b", web));
+        assert!(!allowed_nav("file:///C:/Windows/win.ini", web));
+        assert!(!allowed_nav("ms-settings:privacy", web));
+        assert!(!allowed_nav("data:text/html,x", web));
+        let local = "file:///C:/overlays/alerta.html";
+        assert!(allowed_nav(local, local));
+        assert!(allowed_nav("file:///C:/overlays/otra.html", local));
+        assert!(!allowed_nav("steam://run/1", local));
+    }
+
+    #[test]
+    fn el_log_solo_ve_el_host() {
+        assert_eq!(host("https://user:pw@widgets.example.com:8080/a/b?token=SECRETO#x"), "widgets.example.com:8080");
+        assert_eq!(host("https://x.com"), "x.com");
+        assert_eq!(host("file:///C:/a.html"), "archivo local");
+        assert_eq!(host(""), "archivo local");
+    }
 }

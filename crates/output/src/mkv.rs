@@ -1,10 +1,10 @@
-//! Grabación en Matroska (.mkv): H.264 + una o varias pistas AAC (GRA-01, MIX-15).
+//! Grabación en Matroska (.mkv): H.264, HEVC o AV1 + una o varias pistas AAC (GRA-01, MIX-15, SAL-07/08).
 //! Se escribe en streaming con tamaño de segmento "desconocido": si el programa se cierra de golpe el
 //! archivo se puede reproducir igualmente (solo le faltan la duración y el índice para saltar).
 
 use std::io::{self, Seek, SeekFrom, Write};
 
-use crate::flv;
+use crate::video::{self, Codec};
 
 const SEGMENT: &[u8] = &[0x18, 0x53, 0x80, 0x67];
 const CLUSTER: &[u8] = &[0x1F, 0x43, 0xB6, 0x75];
@@ -14,6 +14,7 @@ const SEEK_SPACE: usize = 32;
 /// Un cluster como mucho cada 30 s: las marcas de tiempo de bloque son relativas y de 16 bits.
 const MAX_CLUSTER_MS: u64 = 30_000;
 
+#[derive(Clone)]
 pub struct AudioTrack {
     pub name: String,
     /// AudioSpecificConfig del codificador AAC.
@@ -24,6 +25,7 @@ pub struct AudioTrack {
 
 pub struct MkvWriter<W: Write + Seek> {
     w: W,
+    codec: Codec,
     size: (u32, u32),
     audio: Vec<AudioTrack>,
     /// Posiciones (absolutas) a completar al cerrar.
@@ -44,26 +46,29 @@ pub struct MkvWriter<W: Write + Seek> {
 
 impl<W: Write + Seek> MkvWriter<W> {
     pub fn new(w: W, width: u32, height: u32, audio: Vec<AudioTrack>) -> Self {
-        Self { w, size: (width, height), audio, segment_data: 0, duration_at: 0, seek_at: 0, started: false, pending: Vec::new(), cluster: Vec::new(), cluster_ts: None, cues: Vec::new(), last_ts: 0, offset: 0 }
+        Self { w, codec: Codec::H264, size: (width, height), audio, segment_data: 0, duration_at: 0, seek_at: 0, started: false, pending: Vec::new(), cluster: Vec::new(), cluster_ts: None, cues: Vec::new(), last_ts: 0, offset: 0 }
     }
 
-    /// Un fotograma en Annex B. Hasta el primer clave (que trae SPS/PPS) no se escribe nada.
+    /// Vídeo HEVC o AV1 en vez de H.264 (antes del primer fotograma).
+    pub fn with_codec(mut self, codec: Codec) -> Self {
+        self.codec = codec;
+        self
+    }
+
+    /// Un fotograma en Annex B (OBUs en AV1). Hasta el primer clave (que trae los parámetros) no se escribe nada.
     pub fn video(&mut self, annexb: &[u8], ts_ms: u64, key: bool) -> io::Result<()> {
-        let nals = flv::nal_units(annexb);
         if !self.started {
-            let sps = nals.iter().find(|n| flv::nal_type(n) == flv::NAL_SPS);
-            let pps = nals.iter().find(|n| flv::nal_type(n) == flv::NAL_PPS);
-            let (Some(sps), Some(pps), true) = (sps, pps, key) else { return Ok(()) };
-            self.header(&flv::avc_sequence_header(sps, pps)[5..])?;
+            let (Some(private), true) = (video::config_record(self.codec, annexb), key) else { return Ok(()) };
+            self.header(&private)?;
             self.offset = ts_ms;
             // primero el clave, que abre el primer cluster; luego el audio guardado que ya le toca
-            self.block(1, &flv::avc_frame(&nals, key)[5..], 0, key)?;
+            self.block(1, &video::sample(self.codec, annexb), 0, key)?;
             for (track, data, ts) in std::mem::take(&mut self.pending) {
                 self.audio(track, &data, ts)?;
             }
             return Ok(());
         }
-        self.block(1, &flv::avc_frame(&nals, key)[5..], ts_ms.saturating_sub(self.offset), key)
+        self.block(1, &video::sample(self.codec, annexb), ts_ms.saturating_sub(self.offset), key)
     }
 
     /// Un fotograma AAC en bruto de la pista de audio `track` (0 = la primera).
@@ -160,7 +165,7 @@ impl<W: Write + Seek> MkvWriter<W> {
         let mut v = Vec::new();
         uint(&mut v, &[0xB0], self.size.0 as u64);
         uint(&mut v, &[0xBA], self.size.1 as u64);
-        let mut t = track_entry(1, 1, "Vídeo", "V_MPEG4/ISO/AVC", avcc, true);
+        let mut t = track_entry(1, 1, "Vídeo", video::mkv_codec_id(self.codec), avcc, true);
         el(&mut t, &[0xE0], &v);
         el(&mut tracks, &[0xAE], &t);
         for (i, a) in self.audio.iter().enumerate() {
@@ -265,6 +270,28 @@ mod tests {
     }
 
     #[test]
+    fn hevc_and_av1_get_their_codec_private() {
+        // HEVC: VPS, SPS (perfil Main, nivel 4.1) y PPS delante del IDR
+        let key = [0, 0, 0, 1, 0x40, 1, 0x0C, 1, 0, 0, 0, 1, 0x42, 1, 1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x7B, 0xA0, 0, 0, 0, 1, 0x44, 1, 0xC1, 0, 0, 0, 1, 0x26, 1, 0xAF];
+        let mut m = MkvWriter::new(Cursor::new(Vec::new()), 64, 64, Vec::new()).with_codec(Codec::Hevc);
+        m.video(&key, 0, true).unwrap();
+        let f = m.finish().unwrap().into_inner();
+        let find = |f: &[u8], pat: &[u8]| f.windows(pat.len()).position(|w| w == pat);
+        assert!(find(&f, b"V_MPEGH/ISO/HEVC").is_some());
+        let hvcc = crate::video::config_record(Codec::Hevc, &key).unwrap();
+        assert!(find(&f, &[&[0x63, 0xA2, 0x80 | hvcc.len() as u8][..], &hvcc].concat()).is_some(), "CodecPrivate = hvcC");
+        assert!(find(&f, &[0, 0, 0, 3, 0x26, 1, 0xAF]).is_some(), "el IDR con su longitud");
+        // AV1: sequence header + frame; el delimitador temporal no se escribe
+        let tu = [0x12, 0, 0x0A, 5, 0, 0, 0, 0x40, 0xFF, 0x32, 3, 7, 8, 9];
+        let mut m = MkvWriter::new(Cursor::new(Vec::new()), 64, 64, Vec::new()).with_codec(Codec::Av1);
+        m.video(&tu, 0, true).unwrap();
+        let f = m.finish().unwrap().into_inner();
+        assert!(find(&f, b"V_AV1").is_some());
+        assert!(find(&f, &[0x63, 0xA2, 0x80 | 11, 0x81, 0x08, 0x0C, 0, 0x0A, 5, 0, 0, 0, 0x40, 0xFF]).is_some(), "CodecPrivate = av1C");
+        assert!(find(&f, &[0x12, 0]).is_none());
+    }
+
+    #[test]
     fn writes_header_clusters_and_patches_on_finish() {
         let track = AudioTrack { name: "Mezcla".into(), config: vec![0x11, 0x90], rate: 48_000, channels: 2 };
         let mut m = MkvWriter::new(Cursor::new(Vec::new()), 1920, 1080, vec![track]);
@@ -280,6 +307,8 @@ mod tests {
         let find = |pat: &[u8]| f.windows(pat.len()).position(|w| w == pat);
         assert_eq!(&f[..4], [0x1A, 0x45, 0xDF, 0xA3]);
         assert!(find(b"V_MPEG4/ISO/AVC").is_some() && find(b"A_AAC").is_some());
+        let avcc = [1, 0x64, 0, 0x2A, 0xFF, 0xE1, 0, 4, 0x67, 0x64, 0, 0x2A, 1, 0, 2, 0x68, 0xEE];
+        assert!(find(&[&[0x63, 0xA2, 0x80 | avcc.len() as u8][..], &avcc].concat()).is_some(), "CodecPrivate = avcC");
         // uno por clave (el archivo empieza en el primero) y el índice al final
         assert_eq!(f.windows(4).filter(|w| *w == CLUSTER).count(), 2);
         assert!(find(&[0xDE, 0xAD, 0xBE, 0xEF]).is_none());

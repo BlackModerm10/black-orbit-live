@@ -21,7 +21,7 @@ use windows::{
     core::{HSTRING, Interface, PCWSTR},
 };
 
-const LOG_DIR: &str = "logs";
+pub(crate) const LOG_DIR: &str = "logs";
 
 /// Últimas líneas del log, para la ventana.
 pub static LOG_TAIL: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
@@ -126,6 +126,91 @@ pub(crate) fn timestamp() -> String {
     )
 }
 
+/// Minuto del día en hora local (para «hora 22:00-02:00» en las automatizaciones).
+pub(crate) fn local_minute() -> u32 {
+    let t = unsafe { GetLocalTime() };
+    t.wHour as u32 * 60 + t.wMinute as u32
+}
+
+/// Ajustes de Windows que pesan al jugar y emitir (NEW-08). `None` = Windows no lo dice (sin el valor en el registro).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WinChecks {
+    /// Programación de GPU acelerada por hardware.
+    pub hags: Option<bool>,
+    pub game_mode: bool,
+    /// Optimizaciones para juegos en ventana.
+    pub windowed_opt: Option<bool>,
+    /// Plan de energía «Economizador» activo.
+    pub power_saver_plan: bool,
+    pub on_battery: bool,
+    /// Ahorro de batería (o de energía) encendido.
+    pub battery_saver: bool,
+}
+
+const HAGS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode";
+const GAME_MODE_KEY: &str = r"HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled";
+const WINDOWED_KEY: &str = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings";
+
+impl WinChecks {
+    /// `get`: valor del registro por ruta («HKLM\…\valor»; un DWORD en decimal); `plan_saver`: plan Economizador;
+    /// `power`: (ACLineStatus, SystemStatusFlag) de GetSystemPowerStatus. Separado para probarlo con valores inyectados.
+    /// Los valores no están documentados en Microsoft Learn: son los que escribe Configuración de Windows.
+    pub fn from(get: impl Fn(&str) -> Option<String>, plan_saver: bool, power: Option<(u8, u8)>) -> Self {
+        let dword = |k: &str| get(k).and_then(|v| v.trim().parse::<u32>().ok());
+        Self {
+            hags: dword(HAGS_KEY).map(|v| v == 2),
+            // sin el valor Windows lo tiene encendido (de serie desde Windows 10 1703)
+            game_mode: dword(GAME_MODE_KEY) != Some(0),
+            windowed_opt: get(WINDOWED_KEY).and_then(|v| v.split(';').find_map(|kv| kv.trim().strip_prefix("SwapEffectUpgradeEnable=").map(|x| x == "1"))),
+            power_saver_plan: plan_saver,
+            on_battery: power.is_some_and(|p| p.0 == 0),
+            battery_saver: power.is_some_and(|p| p.1 == 1),
+        }
+    }
+
+    /// Una línea por ajuste con su estado y, si conviene cambiarlo, la recomendación.
+    pub fn lines(&self) -> Vec<(String, Option<String>)> {
+        let yn = |v: Option<bool>| v.map_or("no se sabe", |v| if v { "activada" } else { "desactivada" });
+        let mut out = vec![
+            (
+                format!("Programación de GPU acelerada por hardware: {}", yn(self.hags)),
+                (self.hags == Some(false)).then(|| "Actívala en Configuración › Pantalla › Gráficos › Cambiar la configuración de gráficos predeterminada (y reinicia): la app y el juego se reparten mejor la GPU.".into()),
+            ),
+            (
+                format!("Modo de juego: {}", if self.game_mode { "activado" } else { "desactivado" }),
+                (!self.game_mode).then(|| "Actívalo en Configuración › Juegos › Modo de juego: Windows da prioridad al juego y no instala actualizaciones mientras juegas.".into()),
+            ),
+            (
+                format!("Optimizaciones para juegos en ventana: {}", yn(self.windowed_opt)),
+                (self.windowed_opt != Some(true)).then(|| "Actívalas en Configuración › Pantalla › Gráficos: los juegos en ventana o sin bordes van con menos retraso y tirones.".into()),
+            ),
+        ];
+        let power = if self.on_battery { "con batería" } else { "enchufado" };
+        let saver = self.power_saver_plan || self.battery_saver;
+        out.push((
+            format!("Energía: {power}{}{}", if self.power_saver_plan { ", plan Economizador" } else { "" }, if self.battery_saver { ", ahorro de batería activado" } else { "" }),
+            (self.on_battery || saver).then(|| "Enchufa el portátil y pon el plan Equilibrado o Alto rendimiento (y quita el ahorro de batería): con batería la gráfica y el procesador van más lentos.".into()),
+        ));
+        out
+    }
+}
+
+/// Lee los ajustes de este equipo.
+pub fn windows_checks() -> WinChecks {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, PowerGetActiveScheme, SYSTEM_POWER_STATUS};
+    // GUID_MAX_POWER_SAVINGS (plan Economizador, «Power Setting GUIDs» en Microsoft Learn)
+    const GUID_MAX_POWER_SAVINGS: windows::core::GUID = windows::core::GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
+    let mut guid = std::ptr::null_mut();
+    let plan_saver = unsafe { PowerGetActiveScheme(None, &mut guid) }.is_ok() && !guid.is_null() && {
+        let saver = unsafe { *guid } == GUID_MAX_POWER_SAVINGS;
+        unsafe { windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(guid.cast()))) };
+        saver
+    };
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    let power = unsafe { GetSystemPowerStatus(&mut ps) }.is_ok().then_some((ps.ACLineStatus, ps.SystemStatusFlag));
+    WinChecks::from(reg_read, plan_saver, power)
+}
+
 /// Escribe `diagnostico-<fecha>.txt` con sistema, GPU, codificadores, audio, configuración y el último log.
 /// Las claves de .env.local se enmascaran; el resto de archivos no contiene claves.
 /// Lo que el asistente y el informe necesitan saber del equipo (AUT-01, AUT-02).
@@ -203,7 +288,7 @@ pub fn write_report(config_file: &str) -> io::Result<PathBuf> {
     let _ = writeln!(r, "\n## Codificadores H.264 por hardware");
     match &hw.encoders {
         Ok(v) if v.is_empty() => {
-            let _ = writeln!(r, "ninguno (la app no puede emitir en este PC)");
+            let _ = writeln!(r, "ninguno (se usará el de software de Windows: mucha más CPU)");
         }
         Ok(v) => v.iter().for_each(|n| {
             let _ = writeln!(r, "- {n}");
@@ -211,6 +296,11 @@ pub fn write_report(config_file: &str) -> io::Result<PathBuf> {
         Err(e) => {
             let _ = writeln!(r, "error: {e}");
         }
+    }
+
+    let _ = writeln!(r, "\n## Windows (NEW-08)");
+    for (line, tip) in windows_checks().lines() {
+        let _ = writeln!(r, "- {line}{}", tip.map_or(String::new(), |t| format!("\n  → {t}")));
     }
 
     let _ = writeln!(r, "\n## Audio (dispositivos predeterminados)");
@@ -330,6 +420,24 @@ fn reg_str(key: &str, value: &str) -> Option<String> {
         .then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
 }
 
+/// Un valor del registro por ruta completa: «HKLM\\…\\valor» o «HKCU\\…\\valor». Los DWORD salen en decimal.
+fn reg_read(path: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD};
+    let (hive, rest) = path.split_once('\\')?;
+    let hive = match hive {
+        "HKLM" => HKEY_LOCAL_MACHINE,
+        "HKCU" => HKEY_CURRENT_USER,
+        _ => return None,
+    };
+    let (key, value) = rest.rsplit_once('\\')?;
+    let mut buf = [0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    let (k, v) = (HSTRING::from(key), HSTRING::from(value));
+    unsafe { RegGetValueW(hive, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr()), RRF_RT_REG_SZ | RRF_RT_REG_DWORD, Some(&mut kind), Some(buf.as_mut_ptr().cast()), Some(&mut len)) }.ok().ok()?;
+    Some(if kind == REG_DWORD { (buf[0] as u32 | (buf[1] as u32) << 16).to_string() } else { String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +446,20 @@ mod tests {
     fn web_urls_are_masked_in_config() {
         let out = masked_web_urls("{\n  \"url\": \"https://streamelements.com/overlay/SECRETO\",\n  \"url\": \"env:TWITCH_URL\"\n}");
         assert!(!out.contains("SECRETO") && out.contains("https://streamelements.com/…") && out.contains("env:TWITCH_URL"), "{out}");
+    }
+
+    #[test]
+    fn reads_windows_settings_from_injected_values() {
+        let reg = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string());
+        let good = WinChecks::from(reg(&[(HAGS_KEY, "2"), (GAME_MODE_KEY, "1"), (WINDOWED_KEY, "VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;")]), false, Some((1, 0)));
+        assert_eq!(good, WinChecks { hags: Some(true), game_mode: true, windowed_opt: Some(true), ..Default::default() });
+        assert!(good.lines().iter().all(|l| l.1.is_none()), "{:?}", good.lines());
+        let bad = WinChecks::from(reg(&[(HAGS_KEY, "1"), (GAME_MODE_KEY, "0"), (WINDOWED_KEY, "SwapEffectUpgradeEnable=0;")]), true, Some((0, 1)));
+        assert_eq!(bad, WinChecks { hags: Some(false), game_mode: false, windowed_opt: Some(false), power_saver_plan: true, on_battery: true, battery_saver: true });
+        assert_eq!(bad.lines().iter().filter(|l| l.1.is_some()).count(), 4);
+        // sin valores: el Modo de juego viene encendido de serie; lo demás no se sabe
+        let none = WinChecks::from(|_: &str| None, false, None);
+        assert_eq!((none.hags, none.game_mode, none.windowed_opt), (None, true, None));
     }
 
     #[test]

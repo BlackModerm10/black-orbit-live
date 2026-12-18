@@ -27,7 +27,8 @@ pub struct Nv12Converter {
 unsafe impl Send for Nv12Converter {}
 
 impl Nv12Converter {
-    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+    /// `quality`: el procesador de vídeo escala con calidad en vez de velocidad (perfil «Máxima calidad»).
+    pub fn new(device: &ID3D11Device, width: u32, height: u32, quality: bool) -> Result<Self> {
         let vdev: ID3D11VideoDevice = device.cast()?;
         let vctx: ID3D11VideoContext1 = unsafe { device.GetImmediateContext()? }.cast()?;
         let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
@@ -39,7 +40,7 @@ impl Nv12Converter {
             OutputFrameRate: rate,
             OutputWidth: width,
             OutputHeight: height,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            Usage: if quality { D3D11_VIDEO_USAGE_OPTIMAL_QUALITY } else { D3D11_VIDEO_USAGE_OPTIMAL_SPEED },
         };
         let enumr = unsafe { vdev.CreateVideoProcessorEnumerator(&desc)? };
         let vp = unsafe { vdev.CreateVideoProcessor(&enumr, 0)? };

@@ -85,7 +85,7 @@ pub fn plan(hw: &Hardware, content: Content, upload_kbps: u32, streams: &[String
         p.2 = kbps_of(p.1);
     }
     match &hw.encoders {
-        Ok(v) if v.is_empty() => warnings.push("No hay codificador por hardware: este PC no puede emitir con la app.".into()),
+        Ok(v) if v.is_empty() => warnings.push("No hay codificador por hardware: se usará el de software de Windows, que gasta mucha CPU. Usa calidad ligera.".into()),
         Err(e) => warnings.push(format!("No se pudieron leer los codificadores: {e}")),
         Ok(_) => {}
     }
@@ -108,6 +108,64 @@ pub fn plan(hw: &Hardware, content: Content, upload_kbps: u32, streams: &[String
         warnings.push("Más de 60 FPS solo lo ve quien elige «Fuente» en Twitch y gasta el doble de codificador: 60 es lo más estable.".into());
     }
     Plan { fps, total_kbps: total(&profiles), profiles, warnings }
+}
+
+/// FPS a los que codificó cada bitrate (AUT-05): (kbps, FPS).
+pub type EncoderBench = Vec<(u32, f64)>;
+
+/// Mide el codificador (AUT-05, AUT-10): crea un H264Encoder a 1080p60 y codifica 120 fotogramas en negro con
+/// cada bitrate. Tarda unos segundos y usa la GPU: va en su propio hilo, nunca en el del reloj.
+pub fn bench_encoder() -> Result<EncoderBench, String> {
+    let _ = unsafe { windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED) };
+    // Media Foundation cuenta los arranques: aquí hace falta aunque el motor no esté en marcha (p. ej. en tests)
+    unsafe { windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_FULL) }.map_err(|e| e.message())?;
+    let (device, _ctx) = encode::create_device().map_err(|e| e.message())?;
+    let tex = encode::create_nv12(&device, 1920, 1080).map_err(|e| e.message())?;
+    let mut out = Vec::new();
+    for kbps in [6000, 12_000, 20_000] {
+        let mut enc = encode::H264Encoder::new(&device, 1920, 1080, 60, kbps).map_err(|e| format!("no se pudo crear el codificador: {}", e.message()))?;
+        let t = std::time::Instant::now();
+        // la textura no se reescribe nunca: vale la misma para todos los fotogramas
+        for n in 0..120 {
+            enc.encode(&tex, n * 10_000_000 / 60, &mut |_| {}).map_err(|e| e.message())?;
+        }
+        enc.finish(&mut |_| {}).map_err(|e| e.message())?;
+        out.push((kbps, 120.0 / t.elapsed().as_secs_f64()));
+    }
+    Ok(out)
+}
+
+/// El resultado en palabras: llega a 1080p60 si codifica al menos un 50 % más rápido que el tiempo real
+/// (en directo comparte la GPU con el juego y con otras emisiones).
+pub fn bench_text(b: &EncoderBench) -> Vec<String> {
+    b.iter()
+        .map(|(kbps, fps)| {
+            let verdict = if *fps >= 90.0 { "llega de sobra" } else if *fps >= 60.0 { "llega justo: con el juego puede ir tarde" } else { "no llega: usa 720p o 30 FPS" };
+            format!("{:.0} Mbps: {fps:.0} FPS a 1080p, {verdict}", *kbps as f64 / 1000.0)
+        })
+        .collect()
+}
+
+/// La clave con la prueba de ancho de banda de Twitch: emite sin salir en directo (AUT-06).
+pub fn bandwidth_url(url: &str) -> String {
+    format!("{url}{}bandwidthtest=true", if url.contains('?') { '&' } else { '?' })
+}
+
+/// Mide la subida contra el ingest de Twitch durante `secs` (AUT-06) enviando datos de relleno como vídeo, tan
+/// rápido como deje la conexión, en modo `bandwidthtest` (nadie lo ve). Devuelve kbps.
+pub fn bandwidth_test(url: &str, secs: u64) -> Result<u32, String> {
+    let mut p = output::Publisher::connect(&bandwidth_url(url)).map_err(|e| e.to_string())?;
+    p.send_metadata(1920, 1080, 60, 6000, 48_000, 160).map_err(|e| e.to_string())?;
+    // SPS/PPS mínimos para que el servidor acepte los fotogramas; el contenido es relleno
+    let mut frame = vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x28, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80, 0, 0, 0, 1, 0x65];
+    frame.extend((0..64 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 | 1));
+    let t = std::time::Instant::now();
+    let mut bytes = 0u64;
+    while t.elapsed().as_secs() < secs {
+        p.send_video(&frame, t.elapsed().as_millis() as u32, bytes == 0).map_err(|e| e.to_string())?;
+        bytes += frame.len() as u64;
+    }
+    Ok((bytes * 8 / 1000 / t.elapsed().as_secs().max(1)) as u32)
 }
 
 #[cfg(test)]
@@ -150,5 +208,21 @@ mod tests {
         assert!(w.iter().any(|w| w.contains("GeForce admiten 8")) && w.iter().any(|w| w.contains("VRAM")) && w.iter().any(|w| w.contains("subida")));
         // en AMD no hay límite de sesiones
         assert!(!plan(&pc(8.0, 0x1002), Content::Game, 0, &ids, 0, kbps).warnings.iter().any(|w| w.contains("GeForce")));
+    }
+
+    #[test]
+    fn bench_words_and_bandwidth_url() {
+        let t = bench_text(&vec![(6000, 240.0), (12_000, 70.0), (20_000, 40.0)]);
+        assert!(t[0].contains("de sobra") && t[1].contains("justo") && t[2].contains("no llega"), "{t:?}");
+        assert_eq!(bandwidth_url("rtmp://live.twitch.tv/app/live_1_abc"), "rtmp://live.twitch.tv/app/live_1_abc?bandwidthtest=true");
+        assert_eq!(bandwidth_url("rtmp://x/app/k?a=1"), "rtmp://x/app/k?a=1&bandwidthtest=true");
+    }
+
+    #[test]
+    #[ignore = "usa la GPU"]
+    fn measures_the_encoder() {
+        let b = bench_encoder().unwrap();
+        assert_eq!(b.len(), 3);
+        assert!(b.iter().all(|(_, fps)| *fps > 1.0), "{b:?}");
     }
 }

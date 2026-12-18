@@ -5,7 +5,7 @@ mod webcam;
 
 use std::sync::Mutex;
 
-pub use media::MediaFile;
+pub use media::{MediaFile, shuffle};
 pub use webcam::{Webcam, list_cameras};
 
 use windows::{

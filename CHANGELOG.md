@@ -1,0 +1,47 @@
+# Cambios
+
+## Sin publicar (camino a 0.2.0)
+
+### Emisión y multistream
+- Bitrate adaptativo por emisión: baja en escalones si la red no da abasto y vuelve a subir solo (MUL-13).
+- Prioridad por destino y límite total de subida (MUL-14, MUL-15).
+- Destinos nuevos o con perfil cambiado se aplican en caliente, sin reiniciar (MUL-04).
+- Grupos de destinos («Solo Twitch», «Todo») y perfiles de delay; al parar con delay, «Enviar lo que falta» o «Cortar ya» (MUL-20, DEL-10, DEL-12).
+- HEVC y AV1 por destino: en grabaciones .mkv y hacia YouTube por Enhanced RTMP (SAL-07, SAL-08).
+- Comprobación antes de emitir: sin clave, más de 60 FPS, escena vacía, todo silenciado, motor sin llegar a sus FPS.
+- Escena de respaldo si se pierde la captura en directo (SEG-13).
+- El codificador usa la GPU de alto rendimiento, sin B-frames, con el de software de Windows si la GPU no tiene.
+
+### Grabación
+- Dividir por tiempo o tamaño, pausar y reanudar, marcadores, grabar con el directo (GRA-07, 11, 14, 16).
+- Convertir MKV a MP4 sin recodificar (GRA-12) y parada limpia con menos de 1 GB libre (GRA-15).
+- Repetir la jugada en el directo con `repetir` (REP-07).
+
+### Escenas, fuentes y edición
+- Importar escenas de OBS, exportar e importar colecciones (.bolcol), carpetas y plantillas de escena, Multiview.
+- Texto dinámico (hora, contadores, tiempo en directo, cuenta atrás) y texto leído de archivo.
+- Presentación de imágenes, listas de reproducción, varias cámaras o capturadoras a la vez, captura de una región.
+- Filtros de vídeo: color key, luma key, nitidez, desenfoque, pixelado, desplazamiento, LUT, máscara, modos de fusión, «Rellenar»; copiar y pegar filtros y transformación.
+- Transiciones stinger, luma y de movimiento; por escena y por lienzo; `transicion-ya`; animaciones con `animar`.
+- Resolución de los lienzos en Ajustes y áreas seguras de TikTok/Shorts en la vista previa.
+- «Aplicar ahora» reinicia el motor sin cerrar la ventana (se pierde el historial de deshacer).
+
+### Audio
+- Expansor, ecualizador de 3 bandas, polaridad, ganancia automática y ducking; filtros activables, reordenables y copiables.
+- Presets de micro, «Escuchar sin filtros», «Solo», volumen por escena, adelanto del audio ajustable.
+
+### Chat y control
+- Chat de Twitch con emotes, insignias, BTTV/FFZ/7TV, menciones y palabras resaltadas; chat y mensaje destacado en pantalla.
+- Control remoto por WebSocket con contraseña y página para el móvil (ver `docs/control-remoto.md`); paneles web.
+
+### Estabilidad, rendimiento y diagnóstico
+- Modo seguro tras un cierre inesperado, con volcado de memoria.
+- Fuentes web con permisos, ventanas emergentes y descargas bloqueadas.
+- Automatizaciones con condiciones Y/O/NO y eventos nuevos; importar y exportar.
+- Historial de estadísticas (CSV), frame pacing del juego, «Medir impacto», perfiles de rendimiento y recorte automático por sobrecarga.
+- Asistente: medir el codificador y la subida; comprobación de los ajustes de Windows.
+- Paquete de diagnóstico desde Ajustes, aviso de versión nueva (desactivable), VRAM y CPU del equipo en la barra.
+- CI en GitHub Actions y plantillas de issues.
+
+## 0.1.0
+- Primera versión.

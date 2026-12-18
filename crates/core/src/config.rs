@@ -29,19 +29,52 @@ pub struct Config {
     pub transition_ms: u32,
     /// Cómo pasa de una escena a otra durante `transition_ms`.
     pub transition_kind: TransitionKind,
+    /// Vídeo del stinger o imagen en escala de grises del barrido luma (TRA-05, TRA-06).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub transition_file: String,
+    /// Stinger: ms del vídeo en los que se cambia de escena por debajo.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub transition_cut_ms: u32,
+    /// Barrido luma: suavizado del borde, 0–1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub transition_softness: f32,
     /// Chats que se leen en el panel de chat (CHA-01).
     pub chat: Vec<ChatChannel>,
+    /// Palabras que resaltan un mensaje del chat (CHA-07), además del nombre de los canales propios.
+    pub chat_highlight: Vec<String>,
+    /// Puerto del servidor local del chat en pantalla (CHA-15): `http://127.0.0.1:<puerto>/chat`; 0 = apagado.
+    /// Se lee al abrir la app.
+    pub chat_overlay_port: u16,
     /// Automatizaciones (MAC-*): cuando pasa algo, una lista de comandos.
     pub automations: Vec<Automation>,
     /// Colección de escenas en uso (ESC-03): `scenes` y `active_scene` son las suyas.
     pub collection: String,
     /// Las demás colecciones guardadas: nombre → (escenas, escena activa).
     pub collections: BTreeMap<String, (Vec<Scene>, String)>,
+    /// Escena de respaldo (SEG-13): en directo, si se pierde la captura de la escena al aire, se pasa a esta
+    /// y se vuelve sola cuando la captura regresa.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_scene: Option<String>,
+    /// Al iniciar la transmisión se inician también las grabaciones, y se paran al detenerla (GRA-14).
+    pub record_with_stream: bool,
+    /// Contadores de los textos dinámicos (`{contador:nombre}`), que cambia el comando `contador` (FUE-24).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub counters: BTreeMap<String, i64>,
+    /// Límite de subida total de las emisiones en kbps (MUL-15); 0 = sin límite. Si la suma lo pasa, se baja
+    /// antes el bitrate de los destinos de menos prioridad.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub upload_kbps: u32,
+    /// Grupos de destinos (MUL-20): nombre → ids de los destinos encendidos («Solo Twitch», «Todo»).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dest_groups: BTreeMap<String, Vec<String>>,
+    /// Perfiles de delay (DEL-10): nombre → segundos («Torneo 120 s» → 120), aplicables a varios destinos.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub delay_profiles: BTreeMap<String, u32>,
 }
 
 pub const MAX_TRANSITION_MS: u32 = 5000;
 
-/// Un chat que se lee: por ahora solo Twitch (sin iniciar sesión).
+/// Un chat que se lee sin iniciar sesión: Twitch o Kick.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChatChannel {
     pub platform: String,
@@ -49,10 +82,14 @@ pub struct ChatChannel {
 }
 
 impl ChatChannel {
-    /// El nombre de canal va tal cual al servidor de chat: solo letras, números y «_» (como los usuarios de Twitch).
+    /// El nombre de canal va tal cual al servidor de chat: solo letras, números y «_» (como los usuarios de Twitch;
+    /// en Kick también «-»).
     pub fn validate(&self) -> Result<(), String> {
-        let ok = self.platform == "twitch" && (1..=25).contains(&self.channel.len()) && self.channel.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        if ok { Ok(()) } else { Err(format!("chat no válido: {} «{}» (canal de Twitch: letras, números y _)", self.platform, self.channel)) }
+        let dash = self.platform == "kick";
+        let ok = (self.platform == "twitch" || dash)
+            && (1..=25).contains(&self.channel.len())
+            && self.channel.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || (dash && c == '-'));
+        if ok { Ok(()) } else { Err(format!("chat no válido: {} «{}» (twitch o kick; canal: letras, números y _)", self.platform, self.channel)) }
     }
 }
 
@@ -69,6 +106,27 @@ pub enum Trigger {
     StreamEnds,
     /// Cada tantos minutos (1–1440).
     Every { minutes: u32 },
+    /// Un destino conecta, cae o reintenta (MAC-08); `dest` vacío = cualquiera.
+    DestConnected {
+        #[serde(default)]
+        dest: String,
+    },
+    DestDown {
+        #[serde(default)]
+        dest: String,
+    },
+    DestReconnecting {
+        #[serde(default)]
+        dest: String,
+    },
+    /// CPU o GPU (3D) de todo el equipo por encima de `percent` durante `secs` seguidos (MAC-10).
+    CpuAbove { percent: u32, secs: u32 },
+    GpuAbove { percent: u32, secs: u32 },
+    /// Los FPS del motor bajan de `fps`.
+    FpsBelow { fps: u32 },
+    RecordingStarts,
+    RecordingEnds,
+    ReplaySaved,
 }
 
 impl Trigger {
@@ -84,7 +142,22 @@ impl Trigger {
             "empieza-directo" => Trigger::StreamStarts,
             "termina-directo" => Trigger::StreamEnds,
             "cada" => Trigger::Every { minutes: rest.parse().ok().filter(|m| (1..=1440).contains(m)).ok_or("uso: cada <minutos, 1–1440>")? },
-            _ => return Err(format!("no sé cuándo es «{text}»: abre, cierra o activa <programa>, empieza-directo, termina-directo o cada <minutos>")),
+            "conecta" => Trigger::DestConnected { dest: rest.into() },
+            "cae" => Trigger::DestDown { dest: rest.into() },
+            "reconecta" => Trigger::DestReconnecting { dest: rest.into() },
+            "cpu-alta" | "gpu-alta" => {
+                let mut w = rest.split_whitespace().map(|v| v.trim_end_matches(['%', 's']).parse::<u32>().ok());
+                let (Some(Some(percent)), Some(Some(secs)), None) = (w.next(), w.next(), w.next()) else { return Err(format!("uso: {word} <%, 1–100> <segundos, 1–3600>")) };
+                if !(1..=100).contains(&percent) || !(1..=3600).contains(&secs) {
+                    return Err(format!("uso: {word} <%, 1–100> <segundos, 1–3600>"));
+                }
+                if word == "cpu-alta" { Trigger::CpuAbove { percent, secs } } else { Trigger::GpuAbove { percent, secs } }
+            }
+            "fps-bajo" => Trigger::FpsBelow { fps: rest.parse().ok().filter(|f| (1..=240).contains(f)).ok_or("uso: fps-bajo <FPS, 1–240>")? },
+            "empieza-grabacion" => Trigger::RecordingStarts,
+            "termina-grabacion" => Trigger::RecordingEnds,
+            "replay-guardado" => Trigger::ReplaySaved,
+            _ => return Err(format!("no sé cuándo es «{text}»: abre, cierra o activa <programa>, empieza-directo, termina-directo, cada <minutos>, conecta, cae o reconecta [destino], cpu-alta o gpu-alta <%> <s>, fps-bajo <FPS>, empieza-grabacion, termina-grabacion o replay-guardado")),
         })
     }
 
@@ -97,7 +170,149 @@ impl Trigger {
             Trigger::StreamStarts => "empieza-directo".into(),
             Trigger::StreamEnds => "termina-directo".into(),
             Trigger::Every { minutes } => format!("cada {minutes}"),
+            Trigger::DestConnected { dest } => format!("conecta {dest}").trim_end().into(),
+            Trigger::DestDown { dest } => format!("cae {dest}").trim_end().into(),
+            Trigger::DestReconnecting { dest } => format!("reconecta {dest}").trim_end().into(),
+            Trigger::CpuAbove { percent, secs } => format!("cpu-alta {percent} {secs}"),
+            Trigger::GpuAbove { percent, secs } => format!("gpu-alta {percent} {secs}"),
+            Trigger::FpsBelow { fps } => format!("fps-bajo {fps}"),
+            Trigger::RecordingStarts => "empieza-grabacion".into(),
+            Trigger::RecordingEnds => "termina-grabacion".into(),
+            Trigger::ReplaySaved => "replay-guardado".into(),
         }
+    }
+}
+
+/// Condición sobre el estado para que una automatización salte (MAC-06, 07): «en-directo y no escena pausa»,
+/// «(abierto osu!.exe o delante osu!.exe) y hora 18:00-23:30». «y» va antes que «o», como en las matemáticas.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case", tag = "si")]
+pub enum Cond {
+    And { all: Vec<Cond> },
+    Or { any: Vec<Cond> },
+    Not { not: Box<Cond> },
+    /// El programa está abierto.
+    Running { app: String },
+    /// Su ventana está en primer plano.
+    Focused { app: String },
+    Live,
+    Recording,
+    Scene { scene: String },
+    /// Entre dos horas «HH:MM» (si `to` < `from`, cruza la medianoche).
+    Time { from: String, to: String },
+}
+
+/// «18:30» → minutos desde medianoche.
+pub fn parse_hhmm(t: &str) -> Option<u32> {
+    let (h, m) = t.split_once(':')?;
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60 && t.len() <= 5).then_some(h * 60 + m)
+}
+
+impl Cond {
+    pub fn parse(text: &str) -> Result<Cond, String> {
+        let padded = text.replace('(', " ( ").replace(')', " ) ");
+        let toks: Vec<&str> = padded.split_whitespace().collect();
+        let mut i = 0;
+        let c = Self::or(&toks, &mut i)?;
+        if i < toks.len() {
+            return Err(format!("condición: sobra «{}»", toks[i..].join(" ")));
+        }
+        Ok(c)
+    }
+
+    fn or(t: &[&str], i: &mut usize) -> Result<Cond, String> {
+        let mut v = vec![Self::and(t, i)?];
+        while t.get(*i) == Some(&"o") {
+            *i += 1;
+            v.push(Self::and(t, i)?);
+        }
+        Ok(if v.len() == 1 { v.remove(0) } else { Cond::Or { any: v } })
+    }
+
+    fn and(t: &[&str], i: &mut usize) -> Result<Cond, String> {
+        let mut v = vec![Self::unary(t, i)?];
+        while t.get(*i) == Some(&"y") {
+            *i += 1;
+            v.push(Self::unary(t, i)?);
+        }
+        Ok(if v.len() == 1 { v.remove(0) } else { Cond::And { all: v } })
+    }
+
+    fn unary(t: &[&str], i: &mut usize) -> Result<Cond, String> {
+        const USE: &str = "condición: abierto <programa>, delante <programa>, en-directo, grabando, escena <escena> u hora <HH:MM>-<HH:MM>, con y, o, no y paréntesis";
+        let word = *t.get(*i).ok_or(USE)?;
+        *i += 1;
+        let arg = |i: &mut usize| {
+            let a = t.get(*i).filter(|a| !matches!(**a, "y" | "o" | "(" | ")")).ok_or(USE)?;
+            *i += 1;
+            Ok::<String, String>(a.to_string())
+        };
+        Ok(match word {
+            "no" => Cond::Not { not: Box::new(Self::unary(t, i)?) },
+            "(" => {
+                let c = Self::or(t, i)?;
+                if t.get(*i) != Some(&")") {
+                    return Err("condición: falta «)»".into());
+                }
+                *i += 1;
+                c
+            }
+            "abierto" => Cond::Running { app: arg(i)? },
+            "delante" => Cond::Focused { app: arg(i)? },
+            "escena" => Cond::Scene { scene: arg(i)? },
+            "hora" => {
+                let a = arg(i)?;
+                let (from, to) = a.split_once('-').filter(|(f, t)| parse_hhmm(f).is_some() && parse_hhmm(t).is_some()).ok_or("uso: hora <HH:MM>-<HH:MM>, p. ej. hora 22:00-02:00")?;
+                Cond::Time { from: from.into(), to: to.into() }
+            }
+            "en-directo" => Cond::Live,
+            "grabando" => Cond::Recording,
+            _ => return Err(format!("no entiendo «{word}»; {USE}")),
+        })
+    }
+
+    /// Lo contrario de `parse`.
+    pub fn text(&self) -> String {
+        let wrap = |c: &Cond| if matches!(c, Cond::And { .. } | Cond::Or { .. }) { format!("({})", c.text()) } else { c.text() };
+        match self {
+            Cond::And { all } => all.iter().map(|c| if matches!(c, Cond::Or { .. }) { wrap(c) } else { c.text() }).collect::<Vec<_>>().join(" y "),
+            Cond::Or { any } => any.iter().map(Cond::text).collect::<Vec<_>>().join(" o "),
+            Cond::Not { not } => format!("no {}", wrap(not)),
+            Cond::Running { app } => format!("abierto {app}"),
+            Cond::Focused { app } => format!("delante {app}"),
+            Cond::Scene { scene } => format!("escena {scene}"),
+            Cond::Time { from, to } => format!("hora {from}-{to}"),
+            Cond::Live => "en-directo".into(),
+            Cond::Recording => "grabando".into(),
+        }
+    }
+
+    /// Evalúa Y/O/NO; `atom` dice si se cumple cada condición simple.
+    pub fn eval(&self, atom: &dyn Fn(&Cond) -> bool) -> bool {
+        match self {
+            Cond::And { all } => all.iter().all(|c| c.eval(atom)),
+            Cond::Or { any } => any.iter().any(|c| c.eval(atom)),
+            Cond::Not { not } => !not.eval(atom),
+            a => atom(a),
+        }
+    }
+
+    /// Si alguna condición simple cumple `f` (para no recorrer los procesos si nadie los pide).
+    pub fn mentions(&self, f: &dyn Fn(&Cond) -> bool) -> bool {
+        match self {
+            Cond::And { all } => all.iter().any(|c| c.mentions(f)),
+            Cond::Or { any } => any.iter().any(|c| c.mentions(f)),
+            Cond::Not { not } => not.mentions(f),
+            a => f(a),
+        }
+    }
+
+    /// `Time`: si `minute` (desde medianoche) está dentro; el resto, falso.
+    pub fn time_matches(&self, minute: u32) -> bool {
+        let Cond::Time { from, to } = self else { return false };
+        let (Some(f), Some(t)) = (parse_hhmm(from), parse_hhmm(to)) else { return false };
+        if f <= t { (f..=t).contains(&minute) } else { minute >= f || minute <= t }
     }
 }
 
@@ -108,6 +323,9 @@ pub struct Automation {
     #[serde(default = "yes")]
     pub enabled: bool,
     pub when: Trigger,
+    /// Además del evento, el estado tiene que cumplir esto (MAC-06, 07); sin ella, basta el evento.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Cond>,
     pub actions: Vec<String>,
 }
 
@@ -120,14 +338,34 @@ impl Automation {
         if self.actions.is_empty() {
             return Err(format!("la automatización «{}» no hace nada", self.name));
         }
+        // la vuelta por el texto comprueba lo mismo que al escribirla (horas, porcentajes…)
+        if let Some(c) = &self.conditions {
+            Cond::parse(&c.text()).map_err(|e| format!("«{}»: {e}", self.name))?;
+        }
         Trigger::parse(&self.when.text()).map(drop)
     }
+}
+
+/// Archivo de automatizaciones para compartir (MAC-11): la lista tal cual, en JSON.
+pub fn automations_to_json(list: &[Automation]) -> String {
+    serde_json::to_string_pretty(list).unwrap_or_default()
+}
+
+/// Lee un archivo de `automations_to_json` y comprueba la forma de cada una.
+pub fn automations_from_json(text: &str) -> Result<Vec<Automation>, String> {
+    let list: Vec<Automation> = serde_json::from_str(text).map_err(|e| format!("no es un archivo de automatizaciones: {e}"))?;
+    for a in &list {
+        a.validate()?;
+    }
+    Ok(list)
 }
 
 /// Tipo de transición entre escenas (TRA-03).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TransitionKind {
+    /// Sin transición (como 0 ms).
+    Cut,
     /// La nueva aparece encima de la anterior.
     #[default]
     Fade,
@@ -135,24 +373,88 @@ pub enum TransitionKind {
     Slide,
     /// La nueva se descubre de izquierda a derecha.
     Wipe,
+    /// Un vídeo por encima; la escena cambia por debajo en el punto de corte (TRA-05).
+    Stinger,
+    /// Barrido guiado por una imagen en escala de grises: lo oscuro cambia antes (TRA-06).
+    Luma,
+    /// Las capas que están en las dos escenas viajan a su sitio nuevo; las demás funden (TRA-09).
+    Move,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 3] = [TransitionKind::Fade, TransitionKind::Slide, TransitionKind::Wipe];
+    pub const ALL: [TransitionKind; 7] =
+        [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::Slide, TransitionKind::Wipe, TransitionKind::Stinger, TransitionKind::Luma, TransitionKind::Move];
 
     /// Nombre en los comandos y en la ventana.
     pub fn name(self) -> &'static str {
         match self {
+            TransitionKind::Cut => "corte",
             TransitionKind::Fade => "fundido",
             TransitionKind::Slide => "deslizar",
             TransitionKind::Wipe => "barrido",
+            TransitionKind::Stinger => "stinger",
+            TransitionKind::Luma => "luma",
+            TransitionKind::Move => "movimiento",
         }
+    }
+
+    /// Necesita un archivo: el vídeo del stinger o la imagen del luma.
+    pub fn uses_file(self) -> bool {
+        matches!(self, TransitionKind::Stinger | TransitionKind::Luma)
     }
 
     pub fn named(name: &str) -> Option<TransitionKind> {
         Self::ALL.into_iter().find(|k| k.name() == name)
     }
 }
+
+/// Una transición propia de una escena (ESC-07) o de un lienzo (TRA-10). Sin `file`, usa el vídeo o la imagen
+/// (con su punto de corte y suavizado) de la transición general.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    pub ms: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub cut_ms: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub softness: f32,
+}
+
+impl Transition {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ms > MAX_TRANSITION_MS {
+            return Err(format!("transición de {} ms: el máximo es {MAX_TRANSITION_MS}", self.ms));
+        }
+        if !(self.softness.is_finite() && (0.0..=1.0).contains(&self.softness)) {
+            return Err(format!("suavizado {} fuera de 0–100 %", self.softness * 100.0));
+        }
+        if self.cut_ms > MAX_STINGER_MS {
+            return Err(format!("punto de corte de {} ms: el máximo es {MAX_STINGER_MS}", self.cut_ms));
+        }
+        Ok(())
+    }
+
+    /// Sin efecto: se cambia de golpe (el stinger dura lo que su vídeo, aunque sean 0 ms).
+    pub fn is_cut(&self) -> bool {
+        self.kind == TransitionKind::Cut || (self.ms == 0 && self.kind != TransitionKind::Stinger)
+    }
+
+    /// «Fundido · 300 ms» para la ventana.
+    pub fn label(&self) -> String {
+        let name = self.kind.name();
+        match self.kind {
+            _ if self.is_cut() => "Corte".into(),
+            TransitionKind::Stinger if self.ms == 0 => "Stinger".into(),
+            _ => format!("{}{} · {} ms", name[..1].to_uppercase(), &name[1..], self.ms),
+        }
+    }
+}
+
+/// Un stinger más largo que esto es un vídeo, no una transición.
+pub const MAX_STINGER_MS: u32 = 30_000;
 
 /// Dirección sin la parte privada: los enlaces de alertas (StreamElements, Streamlabs…) llevan el token en la ruta
 /// o en la consulta, así que solo se enseña el servidor.
@@ -210,8 +512,52 @@ pub fn parse_hotkey(s: &str) -> Result<(u32, u32), String> {
     Ok((mods, key))
 }
 
+/// Códec de vídeo de un destino (SAL-07, SAL-08). HEVC y AV1 solo con codificador por hardware; en emisiones,
+/// solo donde el servicio los acepta por Enhanced RTMP (YouTube).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    pub const ALL: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+
+    /// Nombre en los comandos.
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "av1",
+        }
+    }
+
+    /// Nombre para la ventana.
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC (H.265)",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<VideoCodec> {
+        Self::ALL.into_iter().find(|c| c.name() == name.to_lowercase())
+    }
+
+    fn is_h264(&self) -> bool {
+        *self == VideoCodec::H264
+    }
+}
+
+/// Prioridad más alta de un destino (MUL-14): con el límite de subida se baja antes el de menos.
+pub const MAX_PRIORITY: u8 = 10;
+
 /// Un destino de emisión (Twitch, YouTube, Kick, un servidor propio…).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Destination {
     pub id: String,
     /// id del lienzo que emite.
@@ -241,7 +587,41 @@ pub struct Destination {
     /// 60 o 30.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
+    /// Grabación (GRA-11): abre un archivo nuevo, en el siguiente fotograma clave, cada tantos minutos o MB
+    /// (lo que llegue antes; 0 = sin dividir).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub split_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub split_mb: u32,
+    /// Bitrate adaptativo (MUL-13): baja el bitrate si la red no da abasto. `None` = sí en emisiones, no en grabaciones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<bool>,
+    /// 0–10 (MUL-14): con el límite de subida o sin CPU/GPU se baja o se sugiere parar antes el de menos.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub priority: u8,
+    #[serde(default, skip_serializing_if = "VideoCodec::is_h264")]
+    pub codec: VideoCodec,
+    /// Al pararlo con delay pendiente (DEL-12): cortar ya en vez de enviar lo que falta.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_on_stop: bool,
+    /// Apagado en el panel Destinos: «Iniciar transmisión» no lo incluye.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
+
+impl Destination {
+    pub fn adaptive_on(&self) -> bool {
+        self.adaptive.unwrap_or(!is_recording(&self.url))
+    }
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Un día por archivo y 1 TB como mucho; menos de 10 MB serían archivos de pocos segundos.
+pub const MAX_SPLIT_MINUTES: u32 = 1440;
+pub const SPLIT_MB: std::ops::RangeInclusive<u32> = 10..=1_000_000;
 
 /// 10 min de delay son ~450 MB de memoria a 6000 kbps.
 pub const MAX_DELAY_SECONDS: u32 = 600;
@@ -258,6 +638,15 @@ pub struct Scene {
     pub id: String,
     /// id del lienzo → capas de abajo arriba. Un lienzo que no aparece queda solo con su fondo.
     pub layers: BTreeMap<String, Vec<Layer>>,
+    /// Volumen propio de algunas fuentes mientras esta escena está en el aire (MIX-13): fuente → 1.0 = 100 %.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, f32>,
+    /// Carpeta en el panel Escenas (ESC-05); sin ella, la escena va suelta arriba.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Transición al entrar en esta escena (ESC-07); manda sobre la del lienzo y la general.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -265,6 +654,59 @@ pub struct Scene {
 pub struct Video {
     pub fps: u32,
     pub kbps: u32,
+    /// El audio va este tiempo por delante en las marcas de tiempo para compensar su retraso (0–300 ms);
+    /// se aplica al iniciar cada destino.
+    pub audio_lead_ms: u32,
+    /// Perfil de rendimiento (GAM-13): FPS de la vista previa, calidad del escalado y bitrate de grabación.
+    pub profile: PerfProfile,
+}
+
+pub const MAX_AUDIO_LEAD_MS: u32 = 300;
+
+/// Cuánto se lleva la app frente al juego (GAM-13, GAM-14).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerfProfile {
+    /// Máximo rendimiento del juego: vista previa a 10 FPS, escalado rápido y grabación más ligera.
+    Rendimiento,
+    #[default]
+    Equilibrado,
+    /// Máxima calidad: escalado de calidad y grabación con más bitrate.
+    Calidad,
+}
+
+impl PerfProfile {
+    pub const ALL: [PerfProfile; 3] = [PerfProfile::Rendimiento, PerfProfile::Equilibrado, PerfProfile::Calidad];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PerfProfile::Rendimiento => "rendimiento",
+            PerfProfile::Equilibrado => "equilibrado",
+            PerfProfile::Calidad => "calidad",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
+
+    pub fn preview_fps(self) -> u32 {
+        if self == PerfProfile::Rendimiento { 10 } else { 30 }
+    }
+
+    /// El procesador de vídeo escala pidiendo calidad en vez de velocidad.
+    pub fn quality_scaling(self) -> bool {
+        self == PerfProfile::Calidad
+    }
+
+    /// Bits por píxel y fotograma de una grabación sin bitrate propio, en centésimas.
+    pub fn record_bpp(self) -> u64 {
+        match self {
+            PerfProfile::Rendimiento => 8,
+            PerfProfile::Equilibrado => 12,
+            PerfProfile::Calidad => 18,
+        }
+    }
 }
 
 /// Un lienzo de salida (16:9, 9:16…). Sus capas las pone cada escena.
@@ -275,6 +717,9 @@ pub struct Canvas {
     pub height: u32,
     /// "#RRGGBB" o "#RRGGBBAA"
     pub background: String,
+    /// Transición propia de este lienzo (TRA-10); sin ella, la general.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -314,9 +759,179 @@ pub struct Layer {
     /// Si no, se encaja dentro sin deformarse (las capas de antes y las recién añadidas).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stretch: bool,
+    /// Rellena `rect` sin deformarse recortando lo que sobra (FVI-08); manda sobre `stretch`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill: bool,
+    /// Los demás filtros de vídeo y el modo de fusión.
+    #[serde(default, skip_serializing_if = "VideoFx::is_empty")]
+    pub fx: VideoFx,
     /// Nombre propio en la lista de fuentes («Alertas», «Overlay tosu»); sin él se describe por su contenido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// Nombres de los filtros de vídeo que se pueden apagar sin perder sus valores (`filtro … no`).
+pub const VIDEO_FILTERS: [&str; 11] = ["color", "croma", "marco", "color-key", "luma", "nitidez", "desenfoque", "pixelado", "desplazar", "lut", "mascara"];
+
+/// Filtros de vídeo de una capa (FVI-04…15, DIN-15, DIN-18). Sin ninguno, la capa se dibuja tal cual.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct VideoFx {
+    /// Quitar un color por distancia RGB (FVI-04).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_key: Option<ColorKey>,
+    /// Quitar lo muy oscuro o muy claro (FVI-05).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub luma_key: Option<LumaKey>,
+    /// Nitidez (máscara de enfoque), 0–1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sharpen: f32,
+    /// Radio del desenfoque en píxeles de la fuente, 0–16.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub blur: f32,
+    /// Lado del bloque de pixelado en píxeles de la fuente (0 o 1 = sin), hasta 256.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub pixelate: u32,
+    /// Desplazamiento continuo en píxeles de la fuente por segundo (x, y); la imagen se repite.
+    #[serde(skip_serializing_if = "is_zero2")]
+    pub scroll: [f32; 2],
+    /// LUT .cube aplicada con una intensidad.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lut: Option<Lut>,
+    /// Imagen que recorta la capa con su alfa o su luminancia.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
+    #[serde(skip_serializing_if = "BlendMode::is_normal")]
+    pub blend: BlendMode,
+    /// Filtros apagados (de `VIDEO_FILTERS`): guardan sus valores pero no se aplican.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+}
+
+impl VideoFx {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Si el filtro `name` está encendido (tenga o no valores).
+    pub fn on(&self, name: &str) -> bool {
+        !self.off.iter().any(|o| o == name)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = |v: f32, r: std::ops::RangeInclusive<f32>| v.is_finite() && r.contains(&v);
+        if let Some(k) = &self.color_key {
+            parse_color(&k.color)?;
+            if !ok(k.similarity, 0.0..=1.0) || !ok(k.smoothness, 0.0..=1.0) {
+                return Err(format!("color key no válido: {k:?}"));
+            }
+        }
+        if let Some(k) = &self.luma_key
+            && !(ok(k.min, 0.0..=1.0) && ok(k.max, 0.0..=1.0) && ok(k.smoothness, 0.0..=1.0) && k.min <= k.max)
+        {
+            return Err(format!("luma key no válido (mín. ≤ máx., 0–1): {k:?}"));
+        }
+        if !ok(self.sharpen, 0.0..=1.0) {
+            return Err(format!("nitidez {} fuera de 0–100 %", self.sharpen * 100.0));
+        }
+        if !ok(self.blur, 0.0..=MAX_BLUR) {
+            return Err(format!("desenfoque {} fuera de 0–{MAX_BLUR} px", self.blur));
+        }
+        if self.pixelate > 256 {
+            return Err(format!("pixelado {} fuera de 0–256 px", self.pixelate));
+        }
+        if !self.scroll.iter().all(|v| ok(*v, -5000.0..=5000.0)) {
+            return Err(format!("desplazamiento {:?} fuera de ±5000 px/s", self.scroll));
+        }
+        if let Some(l) = &self.lut
+            && (l.path.trim().is_empty() || !ok(l.amount, 0.0..=1.0))
+        {
+            return Err("la LUT necesita un archivo .cube y una intensidad de 0–100 %".into());
+        }
+        if self.mask.as_ref().is_some_and(|m| m.path.trim().is_empty()) {
+            return Err("la máscara necesita una imagen".into());
+        }
+        if let Some(o) = self.off.iter().find(|o| !VIDEO_FILTERS.contains(&o.as_str())) {
+            return Err(format!("filtro desconocido «{o}» (hay: {})", VIDEO_FILTERS.join(", ")));
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_BLUR: f32 = 16.0;
+
+/// Color key: color a quitar (#RRGGBB) y similitud y suavizado (0–1) por distancia RGB.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ColorKey {
+    pub color: String,
+    pub similarity: f32,
+    pub smoothness: f32,
+}
+
+/// Luma key: se queda lo que tiene la luminancia entre `min` y `max` (0–1), con un borde suave.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct LumaKey {
+    pub min: f32,
+    pub max: f32,
+    pub smoothness: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Lut {
+    pub path: String,
+    /// 0–1.
+    pub amount: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Mask {
+    pub path: String,
+    /// Recorta por la luminancia de la imagen (blanco = se ve) en vez de por su alfa.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub luma: bool,
+}
+
+/// Cómo se mezcla la capa con lo que hay debajo (DIN-15).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Subtract,
+    Lighten,
+    Darken,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 7] = [BlendMode::Normal, BlendMode::Add, BlendMode::Multiply, BlendMode::Screen, BlendMode::Subtract, BlendMode::Lighten, BlendMode::Darken];
+
+    fn is_normal(&self) -> bool {
+        *self == BlendMode::Normal
+    }
+
+    /// Nombre en los comandos y en la ventana.
+    pub fn name(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "normal",
+            BlendMode::Add => "sumar",
+            BlendMode::Multiply => "multiplicar",
+            BlendMode::Screen => "trama",
+            BlendMode::Subtract => "restar",
+            BlendMode::Lighten => "aclarar",
+            BlendMode::Darken => "oscurecer",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<BlendMode> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+fn is_zero2(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
 }
 
 /// Radio de las esquinas y grosor del marco en píxeles del lienzo (0 = sin), y color del marco (#RRGGBB o #RRGGBBAA).
@@ -396,7 +1011,7 @@ fn is_zero(v: &f32) -> bool {
 }
 
 impl Layer {
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if !(0.0..=1.0).contains(&self.opacity) {
             return Err(format!("opacidad {} fuera de 0–1", self.opacity));
         }
@@ -412,6 +1027,7 @@ impl Layer {
         if let Some(f) = &self.frame {
             f.validate()?;
         }
+        self.fx.validate()?;
         if let Some(r) = self.rect
             && (r.w <= 0 || r.h <= 0)
         {
@@ -419,6 +1035,7 @@ impl Layer {
         }
         match &self.source {
             Visual::Color { color } => parse_color(color).map(drop),
+            Visual::Text { file: Some(f), .. } if f.trim().is_empty() => Err("falta el archivo del texto".into()),
             Visual::Text { color, size, .. } if *size > 0.0 && *size <= 1000.0 => parse_color(color).map(drop),
             Visual::Text { size, .. } => Err(format!("tamaño de texto no válido: {size}")),
             Visual::Web { url, width, height } => {
@@ -431,13 +1048,15 @@ impl Layer {
                 Ok(())
             }
             Visual::Scene { scene } if scene.trim().is_empty() => Err("falta la escena que se quiere mostrar".into()),
-            Visual::Media { path, .. } if path.trim().is_empty() => Err("el vídeo necesita un archivo".into()),
+            Visual::Media { path, more, .. } if path.trim().is_empty() || more.iter().any(|m| m.trim().is_empty()) => Err("el vídeo necesita un archivo".into()),
+            Visual::Slideshow { paths, .. } if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) => Err("la presentación necesita una carpeta o imágenes".into()),
+            Visual::Slideshow { seconds, .. } if !(1..=3600).contains(seconds) => Err(format!("segundos por imagen fuera de 1–3600: {seconds}")),
             Visual::Window { exe } if exe.trim().is_empty() => Err("la captura de ventana necesita un ejecutable".into()),
             Visual::Display { index } if *index > 15 => Err(format!("no hay pantalla {}", index + 1)),
             Visual::Webcam { mode: Some([w, h, f]), .. } if !(16..=7680).contains(w) || !(16..=4320).contains(h) || !(1..=240).contains(f) => {
                 Err(format!("modo de cámara no válido: {w}x{h} a {f} FPS"))
             }
-            Visual::Game | Visual::Window { .. } | Visual::Display { .. } | Visual::Webcam { .. } | Visual::Image { .. } | Visual::Media { .. } | Visual::Scene { .. } => Ok(()),
+            Visual::Game | Visual::Window { .. } | Visual::Display { .. } | Visual::Webcam { .. } | Visual::Image { .. } | Visual::Media { .. } | Visual::Slideshow { .. } | Visual::Scene { .. } => Ok(()),
         }
     }
 }
@@ -463,7 +1082,9 @@ pub enum Visual {
     Window { exe: String },
     /// Un monitor entero, por su número (0 = el primero que da Windows).
     Display { index: usize },
-    /// Una cámara; `device` es parte de su nombre (sin él, la primera). Una sola cámara a la vez por ahora.
+    /// Una cámara o capturadora (UVC); `device` es parte de su nombre. Sin él, la que usen las demás capas de cámara
+    /// (como cuando había una sola abierta a la vez) o, si ninguna dice cuál, la primera (`Config::webcam_device`).
+    /// Cada dispositivo distinto se abre una vez y lo comparten sus capas.
     Webcam {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
@@ -481,9 +1102,26 @@ pub enum Visual {
     /// principio cada vez que su escena pasa a estar activa y solo se reproduce mientras lo está.
     Media {
         path: String,
-        /// Volver a empezar al acabar; si no, se queda en el último fotograma.
+        /// Volver a empezar al acabar (la lista entera si hay varios); si no, se queda en el último fotograma.
         #[serde(default = "yes")]
         repeat: bool,
+        /// Más archivos después de `path` (lista de reproducción, FUE-13).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<String>,
+        /// La lista en orden aleatorio.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shuffle: bool,
+    },
+    /// Presentación de imágenes (FUE-11): carpetas (sus imágenes por nombre) o archivos, `seconds` cada una.
+    Slideshow {
+        paths: Vec<String>,
+        #[serde(default = "default_slide_seconds")]
+        seconds: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shuffle: bool,
+        /// Fundido de un segundo entre imágenes; si no, corte.
+        #[serde(default = "yes")]
+        fade: bool,
     },
     /// Página web (overlay de alertas, chat, widgets) dibujada a `width`×`height` píxeles con fondo transparente.
     /// La dirección suele llevar un token: se muestra siempre enmascarada (`mask_url`).
@@ -498,7 +1136,46 @@ pub enum Visual {
         color: String,
         #[serde(default)]
         bold: bool,
+        /// Leer el texto de este archivo (.txt) y volver a leerlo cuando cambia (FUE-16); manda sobre `text`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
     },
+}
+
+/// Nombre de un contador (`{contador:nombre}`, `contador <nombre> +1`).
+pub fn valid_counter(name: &str) -> bool {
+    (1..=40).contains(&name.chars().count()) && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+fn default_slide_seconds() -> u32 {
+    5
+}
+
+/// Extensiones de imagen que lee una presentación (las que abre Windows sin instalar nada más).
+const SLIDE_EXTS: [&str; 9] = ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "jxr"];
+
+/// Las imágenes de una presentación en orden: cada carpeta aporta las suyas ordenadas por nombre (sin subcarpetas)
+/// y cada archivo va tal cual. Una carpeta que no se puede leer no aporta nada.
+pub fn slideshow_files(paths: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let path = Path::new(p);
+        if !path.is_dir() {
+            out.push(p.clone());
+            continue;
+        }
+        let mut files: Vec<String> = fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.is_file() && f.extension().is_some_and(|x| SLIDE_EXTS.iter().any(|e| x.eq_ignore_ascii_case(e))))
+            .map(|f| f.to_string_lossy().into_owned())
+            .collect();
+        files.sort_by_key(|f| f.to_lowercase());
+        out.extend(files);
+    }
+    out
 }
 
 fn default_font() -> String {
@@ -558,9 +1235,31 @@ pub struct AudioSource {
     /// Lienzos (y por tanto destinos) donde esta fuente NO se oye (MIX-16): p. ej. la música fuera de YouTube.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub muted_on: Vec<String>,
-    /// Se aplican en orden, antes del volumen (FAU-01..06).
+    /// Se aplican en orden, antes del volumen (FAU-01..13).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub filters: Vec<Filter>,
+    pub filters: Vec<FilterSlot>,
+    /// No sale en el mezclador (MIX-12); sigue sonando y se ajusta desde Ajustes › Audio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_in_mixer: bool,
+}
+
+/// Un filtro en la cadena de una fuente: apagado se queda en su sitio con sus valores, pero no actúa (FAU-18).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FilterSlot {
+    #[serde(flatten)]
+    pub filter: Filter,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+impl From<Filter> for FilterSlot {
+    fn from(filter: Filter) -> Self {
+        Self { filter, enabled: true }
+    }
 }
 
 /// Filtro de audio. Los umbrales van en dBFS y los tiempos en ms.
@@ -599,6 +1298,48 @@ pub enum Filter {
         #[serde(default = "comp_release")]
         release_ms: f32,
     },
+    /// Lo contrario del compresor (FAU-04): lo que baja de `threshold_db` se hunde según `ratio`. Una puerta suave.
+    Expander {
+        #[serde(default = "expander_threshold")]
+        threshold_db: f32,
+        #[serde(default = "expander_ratio")]
+        ratio: f32,
+        #[serde(default = "comp_attack")]
+        attack_ms: f32,
+        #[serde(default = "gate_release")]
+        release_ms: f32,
+    },
+    /// Ecualizador de 3 bandas (FAU-07): graves (estante a 150 Hz), medios (campana a 1 kHz) y agudos (estante a 6 kHz).
+    Equalizer {
+        #[serde(default)]
+        low_db: f32,
+        #[serde(default)]
+        mid_db: f32,
+        #[serde(default)]
+        high_db: f32,
+    },
+    /// Invierte la polaridad (FAU-13): para un micro que se anula con otro.
+    InvertPolarity,
+    /// Control automático de ganancia (FAU-10): sube o baja poco a poco para que la fuente ronde `target_db` (RMS).
+    AutoGain {
+        #[serde(default = "agc_target")]
+        target_db: f32,
+        #[serde(default = "agc_max")]
+        max_gain_db: f32,
+    },
+    /// Baja esta fuente `reduction_db` mientras `source` (p. ej. el micro) pasa de `threshold_db` (FAU-09).
+    /// Lo aplica el mezclador, que tiene las dos señales a la vez: no añade retraso.
+    Ducking {
+        source: String,
+        #[serde(default = "duck_threshold")]
+        threshold_db: f32,
+        #[serde(default = "duck_reduction")]
+        reduction_db: f32,
+        #[serde(default = "duck_attack")]
+        attack_ms: f32,
+        #[serde(default = "duck_release")]
+        release_ms: f32,
+    },
 }
 
 fn gate_threshold() -> f32 {
@@ -622,9 +1363,47 @@ fn comp_release() -> f32 {
 fn limiter_threshold() -> f32 {
     -1.0
 }
+fn expander_threshold() -> f32 {
+    -40.0
+}
+fn expander_ratio() -> f32 {
+    2.0
+}
+fn agc_target() -> f32 {
+    -20.0
+}
+fn agc_max() -> f32 {
+    12.0
+}
+fn duck_threshold() -> f32 {
+    -35.0
+}
+fn duck_reduction() -> f32 {
+    12.0
+}
+fn duck_attack() -> f32 {
+    20.0
+}
+fn duck_release() -> f32 {
+    400.0
+}
+
+/// Un valor ajustable de un filtro, para la consola (`filtro-ajustar`) y los deslizadores de la ventana.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilterParam {
+    /// Nombre en la consola: `umbral`, `relacion`, `ataque`…
+    pub name: &'static str,
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+    pub unit: &'static str,
+}
 
 impl Filter {
-    /// El filtro de un tipo con sus valores recomendados (`ganancia`, `ruido`, `puerta`, `compresor`, `limitador`).
+    /// Los tipos, por su nombre en la consola.
+    pub const KINDS: [&'static str; 10] = ["ganancia", "ruido", "puerta", "compresor", "limitador", "expansor", "ecualizador", "polaridad", "autoganancia", "ducking"];
+
+    /// El filtro de un tipo con sus valores recomendados. El ducking sale sin fuente que lo active.
     pub fn named(name: &str) -> Result<Filter, String> {
         Ok(match name {
             "ganancia" => Filter::Gain { db: 0.0 },
@@ -638,38 +1417,140 @@ impl Filter {
                 makeup_db: 0.0,
             },
             "limitador" => Filter::Limiter { threshold_db: limiter_threshold(), release_ms: comp_release() },
-            _ => return Err(format!("filtro desconocido: {name} (ganancia, ruido, puerta, compresor, limitador)")),
+            "expansor" => Filter::Expander { threshold_db: expander_threshold(), ratio: expander_ratio(), attack_ms: comp_attack(), release_ms: gate_release() },
+            "ecualizador" => Filter::Equalizer { low_db: 0.0, mid_db: 0.0, high_db: 0.0 },
+            "polaridad" => Filter::InvertPolarity,
+            "autoganancia" => Filter::AutoGain { target_db: agc_target(), max_gain_db: agc_max() },
+            "ducking" => Filter::Ducking { source: String::new(), threshold_db: duck_threshold(), reduction_db: duck_reduction(), attack_ms: duck_attack(), release_ms: duck_release() },
+            _ => return Err(format!("filtro desconocido: {name} ({})", Self::KINDS.join(", "))),
         })
+    }
+
+    /// Su nombre en la consola (el que acepta `named`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Filter::Gain { .. } => "ganancia",
+            Filter::NoiseSuppression => "ruido",
+            Filter::NoiseGate { .. } => "puerta",
+            Filter::Compressor { .. } => "compresor",
+            Filter::Limiter { .. } => "limitador",
+            Filter::Expander { .. } => "expansor",
+            Filter::Equalizer { .. } => "ecualizador",
+            Filter::InvertPolarity => "polaridad",
+            Filter::AutoGain { .. } => "autoganancia",
+            Filter::Ducking { .. } => "ducking",
+        }
+    }
+
+    /// Nombre para la ventana.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Filter::Gain { .. } => "Ganancia",
+            Filter::NoiseSuppression => "Supresión de ruido",
+            Filter::NoiseGate { .. } => "Puerta de ruido",
+            Filter::Compressor { .. } => "Compresor",
+            Filter::Limiter { .. } => "Limitador",
+            Filter::Expander { .. } => "Expansor",
+            Filter::Equalizer { .. } => "Ecualizador de 3 bandas",
+            Filter::InvertPolarity => "Invertir polaridad",
+            Filter::AutoGain { .. } => "Ganancia automática",
+            Filter::Ducking { .. } => "Bajar con otra fuente (ducking)",
+        }
     }
 
     pub fn same_kind(&self, other: &Filter) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        let db = |v: f32, what: &str| if (-100.0..=0.0).contains(&v) { Ok(()) } else { Err(format!("{what} {v} dB fuera de -100–0")) };
-        let ms = |v: f32| if (0.0..=5000.0).contains(&v) { Ok(()) } else { Err(format!("tiempo {v} ms fuera de 0–5000")) };
-        match *self {
-            Filter::Gain { db } if !(-30.0..=30.0).contains(&db) => Err(format!("ganancia {db} dB fuera de -30–30")),
-            Filter::Gain { .. } | Filter::NoiseSuppression => Ok(()),
-            Filter::NoiseGate { threshold_db, release_ms } => db(threshold_db, "umbral").and(ms(release_ms)),
-            Filter::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
-                if !(1.0..=30.0).contains(&ratio) {
-                    return Err(format!("relación {ratio} fuera de 1–30"));
-                }
-                if !(0.0..=30.0).contains(&makeup_db) {
-                    return Err(format!("ganancia de compensación {makeup_db} dB fuera de 0–30"));
-                }
-                db(threshold_db, "umbral").and(ms(attack_ms)).and(ms(release_ms))
-            }
-            Filter::Limiter { threshold_db, release_ms } => db(threshold_db, "umbral").and(ms(release_ms)),
+    /// Los valores numéricos con su nombre y rango: una sola tabla para validar, la consola y la ventana.
+    fn fields_mut(&mut self) -> Vec<(&'static str, &mut f32, f32, f32, &'static str)> {
+        const DB: (f32, f32) = (-100.0, 0.0);
+        const MS: (f32, f32) = (0.0, 5000.0);
+        match self {
+            Filter::Gain { db } => vec![("db", db, -30.0, 30.0, "dB")],
+            Filter::NoiseSuppression | Filter::InvertPolarity => Vec::new(),
+            Filter::NoiseGate { threshold_db, release_ms } => vec![("umbral", threshold_db, DB.0, DB.1, "dB"), ("liberacion", release_ms, MS.0, MS.1, "ms")],
+            Filter::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => vec![
+                ("umbral", threshold_db, DB.0, DB.1, "dB"),
+                ("relacion", ratio, 1.0, 30.0, ":1"),
+                ("ataque", attack_ms, MS.0, MS.1, "ms"),
+                ("liberacion", release_ms, MS.0, MS.1, "ms"),
+                ("compensacion", makeup_db, 0.0, 30.0, "dB"),
+            ],
+            Filter::Limiter { threshold_db, release_ms } => vec![("umbral", threshold_db, DB.0, DB.1, "dB"), ("liberacion", release_ms, MS.0, MS.1, "ms")],
+            Filter::Expander { threshold_db, ratio, attack_ms, release_ms } => vec![
+                ("umbral", threshold_db, DB.0, DB.1, "dB"),
+                ("relacion", ratio, 1.0, 10.0, ":1"),
+                ("ataque", attack_ms, MS.0, MS.1, "ms"),
+                ("liberacion", release_ms, MS.0, MS.1, "ms"),
+            ],
+            Filter::Equalizer { low_db, mid_db, high_db } => vec![("graves", low_db, -20.0, 20.0, "dB"), ("medios", mid_db, -20.0, 20.0, "dB"), ("agudos", high_db, -20.0, 20.0, "dB")],
+            Filter::AutoGain { target_db, max_gain_db } => vec![("objetivo", target_db, -60.0, 0.0, "dB"), ("maximo", max_gain_db, 0.0, 30.0, "dB")],
+            Filter::Ducking { threshold_db, reduction_db, attack_ms, release_ms, .. } => vec![
+                ("umbral", threshold_db, DB.0, DB.1, "dB"),
+                ("reduccion", reduction_db, 0.0, 60.0, "dB"),
+                ("ataque", attack_ms, MS.0, MS.1, "ms"),
+                ("liberacion", release_ms, MS.0, MS.1, "ms"),
+            ],
         }
+    }
+
+    pub fn params(&self) -> Vec<FilterParam> {
+        self.clone().fields_mut().into_iter().map(|(name, v, min, max, unit)| FilterParam { name, value: *v, min, max, unit }).collect()
+    }
+
+    /// Cambia un valor por su nombre (`umbral`, `relacion`…), dentro de su rango.
+    pub fn set_param(&mut self, name: &str, value: f32) -> Result<(), String> {
+        let kind = self.kind();
+        let mut fields = self.fields_mut();
+        let names: Vec<&str> = fields.iter().map(|f| f.0).collect();
+        let Some((_, v, min, max, unit)) = fields.iter_mut().find(|f| f.0 == name) else {
+            return Err(format!("{kind} no tiene «{name}» (tiene: {})", if names.is_empty() { "nada que ajustar".into() } else { names.join(", ") }));
+        };
+        if !(*min..=*max).contains(&value) {
+            return Err(format!("{name} {value} {unit} fuera de {min}–{max}"));
+        }
+        **v = value;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for p in self.params() {
+            if !(p.min..=p.max).contains(&p.value) {
+                return Err(format!("{} {}: {} {} fuera de {}–{}", self.kind(), p.name, p.value, p.unit, p.min, p.max));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cadenas recomendadas para un micro (FAU-16): `voz`, `diadema`, `condensador` o `ninguno`.
+    pub fn preset(name: &str) -> Result<Vec<FilterSlot>, String> {
+        let gate = |threshold_db| Filter::NoiseGate { threshold_db, release_ms: gate_release() };
+        let eq = |low_db, mid_db, high_db| Filter::Equalizer { low_db, mid_db, high_db };
+        let comp = |threshold_db, ratio| Filter::Compressor { threshold_db, ratio, attack_ms: comp_attack(), release_ms: comp_release(), makeup_db: 3.0 };
+        let limit = Filter::Limiter { threshold_db: limiter_threshold(), release_ms: comp_release() };
+        let chain = match name {
+            "voz" => vec![Filter::NoiseSuppression, gate(-45.0), comp(-18.0, 4.0), limit],
+            // pegado a la boca: entra flojo y con golpes de aire; se recortan graves y se aclara la voz
+            "diadema" => vec![Filter::NoiseSuppression, gate(-50.0), eq(-4.0, 0.0, 2.0), comp(-22.0, 3.0), limit],
+            // muy sensible: coge la habitación y el teclado; puerta más alta y menos graves y sibilancia
+            "condensador" => vec![Filter::NoiseSuppression, gate(-40.0), eq(-3.0, 1.0, -1.5), comp(-18.0, 3.0), limit],
+            "ninguno" => Vec::new(),
+            _ => return Err(format!("preset desconocido: {name} (voz, diadema, condensador, ninguno)")),
+        };
+        Ok(chain.into_iter().map(FilterSlot::from).collect())
+    }
+}
+
+impl FilterSlot {
+    pub fn validate(&self) -> Result<(), String> {
+        self.filter.validate()
     }
 }
 
 impl AudioSource {
     pub fn new(id: &str, kind: SourceKind) -> Self {
-        Self { id: id.into(), kind, volume: 1.0, muted: false, balance: 0.0, mono: false, monitor: false, delay_ms: 0, muted_on: Vec::new(), filters: Vec::new() }
+        Self { id: id.into(), kind, volume: 1.0, muted: false, balance: 0.0, mono: false, monitor: false, delay_ms: 0, muted_on: Vec::new(), filters: Vec::new(), hidden_in_mixer: false }
     }
 }
 
@@ -686,9 +1567,9 @@ impl Default for Config {
             ],
             master_volume: 1.0,
             canvases: vec![
-                Canvas { id: "horizontal".into(), width: 1920, height: 1080, background: "#000000".into() },
+                Canvas { id: "horizontal".into(), width: 1920, height: 1080, background: "#000000".into(), transition: None },
                 // gris muy oscuro: el hueco de arriba y abajo se distingue del negro del juego
-                Canvas { id: "vertical".into(), width: 1080, height: 1920, background: "#0F0F14".into() },
+                Canvas { id: "vertical".into(), width: 1080, height: 1920, background: "#0F0F14".into(), transition: None },
             ],
             scenes: vec![
                 // vacía, como OBS: cada uno añade sus fuentes (pantalla, juego, cámara…)
@@ -699,10 +1580,21 @@ impl Default for Config {
             hotkeys: BTreeMap::from([("Ctrl+Alt+R".into(), "guardar".into())]),
             transition_ms: 300,
             transition_kind: TransitionKind::Fade,
+            transition_file: String::new(),
+            transition_cut_ms: 0,
+            transition_softness: 0.0,
             chat: Vec::new(),
+            chat_highlight: Vec::new(),
+            chat_overlay_port: 8787,
             automations: Vec::new(),
             collection: "principal".into(),
             collections: BTreeMap::new(),
+            fallback_scene: None,
+            record_with_stream: false,
+            counters: BTreeMap::new(),
+            upload_kbps: 0,
+            dest_groups: BTreeMap::new(),
+            delay_profiles: BTreeMap::new(),
         }
     }
 }
@@ -721,18 +1613,23 @@ impl Config {
 
 impl Default for Video {
     fn default() -> Self {
-        Self { fps: 60, kbps: 6000 }
+        Self { fps: 60, kbps: 6000, audio_lead_ms: 40, profile: PerfProfile::Equilibrado }
     }
 }
 
 impl Layer {
+    /// Una capa con esa fuente, a lienzo entero y sin filtros.
+    pub fn of(source: Visual) -> Self {
+        Self { source, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill: false, fx: VideoFx::default(), name: None }
+    }
+
     pub fn game() -> Self {
-        Self { source: Visual::Game, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, name: None }
+        Self { source: Visual::Game, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill: false, fx: VideoFx::default(), name: None }
     }
 
     pub fn text(text: &str) -> Self {
-        let source = Visual::Text { text: text.into(), font: default_font(), size: 96.0, color: white(), bold: true };
-        Self { source, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, name: None }
+        let source = Visual::Text { text: text.into(), font: default_font(), size: 96.0, color: white(), bold: true, file: None };
+        Self { source, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill: false, fx: VideoFx::default(), name: None }
     }
 }
 
@@ -740,7 +1637,7 @@ impl Scene {
     /// Las mismas capas en los dos lienzos por defecto.
     fn same_everywhere(id: &str, layers: Vec<Layer>) -> Self {
         let layers = ["horizontal", "vertical"].into_iter().map(|c| (c.to_owned(), layers.clone())).collect();
-        Self { id: id.into(), layers }
+        Self { id: id.into(), layers, volumes: BTreeMap::new(), folder: None, transition: None }
     }
 }
 
@@ -828,8 +1725,9 @@ impl Config {
                 return Err(format!("hay dos automatizaciones «{}»", a.name));
             }
         }
-        if self.transition_ms > MAX_TRANSITION_MS {
-            return Err(format!("transición de {} ms: el máximo es {MAX_TRANSITION_MS}", self.transition_ms));
+        self.general_transition().validate()?;
+        for t in self.scenes.iter().flat_map(|s| &s.transition).chain(self.canvases.iter().flat_map(|c| &c.transition)) {
+            t.validate()?;
         }
         let v = &self.video;
         if !(1..=240).contains(&v.fps) {
@@ -837,6 +1735,9 @@ impl Config {
         }
         if !(500..=50_000).contains(&v.kbps) {
             return Err(format!("bitrate no válido: {} kbps (500–50000)", v.kbps));
+        }
+        if v.audio_lead_ms > MAX_AUDIO_LEAD_MS {
+            return Err(format!("adelanto del audio de {} ms: el máximo es {MAX_AUDIO_LEAD_MS}", v.audio_lead_ms));
         }
         if !(0.0..=MAX_VOLUME).contains(&self.master_volume) {
             return Err(format!("volumen maestro fuera de rango: {} (0–{MAX_VOLUME})", self.master_volume));
@@ -857,6 +1758,7 @@ impl Config {
             for f in &a.filters {
                 f.validate().map_err(|e| format!("filtro de {}: {e}", a.id))?;
             }
+            self.check_ducking(&a.id, &a.filters)?;
             if self.audio[..i].iter().any(|b| b.id == a.id) {
                 return Err(format!("fuente de audio repetida: {}", a.id));
             }
@@ -899,9 +1801,32 @@ impl Config {
             if d.replay_seconds > MAX_REPLAY_SECONDS {
                 return Err(format!("el replay {} guarda como mucho {MAX_REPLAY_SECONDS} s", d.id));
             }
+            if (d.split_minutes > 0 || d.split_mb > 0) && (!is_recording(&d.url) || d.replay_seconds > 0) {
+                return Err(format!("{}: dividir en archivos es para grabaciones (no emisiones ni replay)", d.id));
+            }
+            if d.split_minutes > MAX_SPLIT_MINUTES || (d.split_mb > 0 && !SPLIT_MB.contains(&d.split_mb)) {
+                return Err(format!("{}: dividir cada 1–{MAX_SPLIT_MINUTES} min o {}–{} MB", d.id, SPLIT_MB.start(), SPLIT_MB.end()));
+            }
+            if d.priority > MAX_PRIORITY {
+                return Err(format!("{}: prioridad de 0 a {MAX_PRIORITY}", d.id));
+            }
+        }
+        if self.upload_kbps != 0 && !(500..=1_000_000).contains(&self.upload_kbps) {
+            return Err(format!("límite de subida no válido: {} kbps (500–1000000, 0 = sin límite)", self.upload_kbps));
+        }
+        for name in self.dest_groups.keys().chain(self.delay_profiles.keys()) {
+            if name.trim().is_empty() || name.trim() != name || name.chars().count() > 40 {
+                return Err(format!("nombre no válido: «{name}» (1–40 caracteres, sin espacios al principio ni al final)"));
+            }
+        }
+        if let Some((name, s)) = self.delay_profiles.iter().find(|(_, s)| **s > MAX_DELAY_SECONDS) {
+            return Err(format!("el perfil de delay «{name}» tiene {s} s: el máximo es {MAX_DELAY_SECONDS}"));
         }
         if self.canvases.is_empty() {
             return Err("hace falta al menos un lienzo".into());
+        }
+        if let Some(n) = self.counters.keys().find(|n| !valid_counter(n)) {
+            return Err(format!("nombre de contador no válido: «{n}» (letras, números, «_» o «-», hasta 40)"));
         }
         for (i, c) in self.canvases.iter().enumerate() {
             if self.canvases[..i].iter().any(|d| d.id == c.id) {
@@ -933,6 +1858,9 @@ impl Config {
                     l.validate().map_err(at)?;
                 }
             }
+            if let Some((a, v)) = sc.volumes.iter().find(|(_, v)| !(0.0..=MAX_VOLUME).contains(*v)) {
+                return Err(format!("escena {}: volumen de {a} fuera de rango: {v} (0–{MAX_VOLUME})", sc.id));
+            }
         }
         self.scene(&self.active_scene)?;
         Ok(())
@@ -949,6 +1877,37 @@ impl Config {
             .ok_or(format!("la escena «{scene}» no tiene capa {layer} en el lienzo «{canvas}»"))
     }
 
+    /// La transición general, la de Ajustes.
+    pub fn general_transition(&self) -> Transition {
+        Transition { kind: self.transition_kind, ms: self.transition_ms, file: self.transition_file.clone(), cut_ms: self.transition_cut_ms, softness: self.transition_softness }
+    }
+
+    /// La transición al entrar en `scene` en el lienzo `canvas`: la de la escena, si no la del lienzo, si no la general.
+    pub fn transition(&self, scene: &str, canvas: &str) -> Transition {
+        let own = self.scenes.iter().find(|s| s.id == scene).and_then(|s| s.transition.as_ref());
+        let own = own.or_else(|| self.canvases.iter().find(|c| c.id == canvas).and_then(|c| c.transition.as_ref()));
+        self.with_general_file(own.cloned().unwrap_or_else(|| self.general_transition()))
+    }
+
+    /// Una transición sin archivo toma el vídeo o la imagen de la general (con su corte y suavizado).
+    pub fn with_general_file(&self, mut t: Transition) -> Transition {
+        if t.file.is_empty() {
+            (t.file, t.cut_ms, t.softness) = (self.transition_file.clone(), self.transition_cut_ms, self.transition_softness);
+        }
+        t
+    }
+
+    /// La cámara de una capa de webcam: la suya o, sin ella, la primera que diga alguna capa de cámara (la que se
+    /// abría para todas cuando había una sola); `None` = la primera que dé Windows.
+    pub fn webcam_device(&self, device: &Option<String>) -> Option<String> {
+        device.clone().or_else(|| {
+            self.scenes.iter().flat_map(|s| s.layers.values().flatten()).find_map(|l| match &l.source {
+                Visual::Webcam { device: Some(d), .. } => Some(d.clone()),
+                _ => None,
+            })
+        })
+    }
+
     pub fn scene(&self, id: &str) -> Result<&Scene, String> {
         self.scenes.iter().find(|s| s.id == id).ok_or_else(|| {
             let ids: Vec<&str> = self.scenes.iter().map(|s| s.id.as_str()).collect();
@@ -959,6 +1918,26 @@ impl Config {
     /// Un lienzo o un destino: lo que acepta `muted_on`.
     pub fn is_output(&self, id: &str) -> bool {
         self.canvases.iter().any(|c| c.id == id) || self.destinations.iter().any(|d| d.id == id)
+    }
+
+    /// El ducking de `id` lo tiene que activar otra fuente que exista.
+    pub fn check_ducking(&self, id: &str, filters: &[FilterSlot]) -> Result<(), String> {
+        for f in filters {
+            if let Filter::Ducking { source, .. } = &f.filter {
+                if source == id {
+                    return Err(format!("el ducking de {id} no puede depender de sí misma"));
+                }
+                if !self.audio.iter().any(|a| &a.id == source) {
+                    return Err(format!("el ducking de {id} depende de «{source}», que no es ninguna fuente de audio"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// El volumen de una fuente con la escena activa: el propio de la escena si lo tiene (MIX-13).
+    pub fn volume_now(&self, a: &AudioSource) -> f32 {
+        self.scene(&self.active_scene).ok().and_then(|s| s.volumes.get(&a.id).copied()).unwrap_or(a.volume)
     }
 
     pub fn source_mut(&mut self, id: &str) -> Result<&mut AudioSource, String> {
@@ -975,6 +1954,44 @@ mod tests {
     }
 
     #[test]
+    fn slideshow_lists_folder_images_by_name_then_files() {
+        let dir = std::env::temp_dir().join(format!("msa-test-{}-pase", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["b.PNG", "a.jpg", "notas.txt", "sub/c.png"] {
+            fs::write(dir.join(f), b"x").unwrap();
+        }
+        let d = dir.to_string_lossy().into_owned();
+        let got = slideshow_files(&[d.clone(), "C:/suelta.png".into()]);
+        let names: Vec<_> = got.iter().map(|p| Path::new(p).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.jpg", "b.PNG", "suelta.png"], "sin el .txt ni la subcarpeta");
+        fs::remove_dir_all(&dir).unwrap();
+        // una presentación se valida y sus valores por defecto llegan
+        let l: Layer = serde_json::from_str(&format!(r#"{{"source": {{"type": "slideshow", "paths": [{}]}}}}"#, serde_json::to_string(&d).unwrap())).unwrap();
+        assert_eq!(l.source, Visual::Slideshow { paths: vec![d], seconds: 5, shuffle: false, fade: true });
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn old_webcam_layers_use_the_camera_chosen_before() {
+        // antes había una sola cámara para todas: la de la primera capa que la decía
+        let mut c = Config::sample();
+        let cam = |device: Option<&str>| Layer { source: Visual::Webcam { device: device.map(String::from), mode: None }, ..Layer::game() };
+        let old: Layer = serde_json::from_str(r#"{"source": {"type": "webcam"}}"#).unwrap();
+        assert_eq!(old.source, cam(None).source);
+        c.scenes[0].layers.get_mut("horizontal").unwrap().push(old);
+        assert_eq!(c.webcam_device(&None), None, "ninguna dice cuál: la primera de Windows");
+        c.scenes[1].layers.get_mut("vertical").unwrap().push(cam(Some("Elgato HD60 X")));
+        assert_eq!(c.webcam_device(&None).as_deref(), Some("Elgato HD60 X"));
+        assert_eq!(c.webcam_device(&Some("Trust".into())).as_deref(), Some("Trust"));
+        // y los textos y vídeos de antes siguen leyéndose
+        let t: Visual = serde_json::from_str(r#"{"type": "text", "text": "hola"}"#).unwrap();
+        assert!(matches!(t, Visual::Text { file: None, .. }));
+        let m: Visual = serde_json::from_str(r#"{"type": "media", "path": "a.mp4"}"#).unwrap();
+        assert_eq!(m, Visual::Media { path: "a.mp4".into(), repeat: true, more: vec![], shuffle: false });
+    }
+
+    #[test]
     fn missing_file_gives_defaults_and_roundtrips() {
         let p = tmp("roundtrip");
         let _ = fs::remove_file(&p);
@@ -984,6 +2001,31 @@ mod tests {
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
         fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn filters_roundtrip_with_enabled_flag() {
+        for k in Filter::KINDS {
+            let f = Filter::named(k).unwrap();
+            assert_eq!(f.kind(), k);
+            f.validate().unwrap();
+        }
+        // lo de antes (sin `enabled`) se lee encendido y encendido no se escribe
+        let old: Vec<FilterSlot> = serde_json::from_str(r#"[{"type":"noise_suppression"},{"type":"gain","db":3.0}]"#).unwrap();
+        assert!(old.iter().all(|f| f.enabled) && old[1].filter == Filter::Gain { db: 3.0 });
+        assert_eq!(serde_json::to_string(&old[0]).unwrap(), r#"{"type":"noise_suppression"}"#);
+        let off = FilterSlot { filter: Filter::named("ecualizador").unwrap(), enabled: false };
+        let text = serde_json::to_string(&off).unwrap();
+        assert!(text.contains(r#""enabled":false"#), "{text}");
+        assert_eq!(serde_json::from_str::<FilterSlot>(&text).unwrap(), off);
+        let mut comp = Filter::named("compresor").unwrap();
+        comp.set_param("relacion", 8.0).unwrap();
+        assert!(matches!(comp, Filter::Compressor { ratio: 8.0, .. }));
+        assert!(comp.set_param("relacion", 99.0).is_err() && comp.set_param("graves", 1.0).is_err());
+        for p in ["voz", "diadema", "condensador", "ninguno"] {
+            assert!(Filter::preset(p).unwrap().iter().all(|f| f.validate().is_ok()));
+        }
+        assert!(Filter::preset("otro").is_err());
     }
 
     #[test]
@@ -1044,7 +2086,7 @@ mod tests {
 
     #[test]
     fn validates_destinations() {
-        let d = |id: &str, canvas: &str, url: &str| Destination { id: id.into(), canvas: canvas.into(), url: url.into(), enabled: true, replay_seconds: 0, delay_seconds: 0, kbps: None, height: None, fps: None };
+        let d = |id: &str, canvas: &str, url: &str| Destination { id: id.into(), canvas: canvas.into(), url: url.into(), enabled: true, replay_seconds: 0, delay_seconds: 0, kbps: None, height: None, fps: None, split_minutes: 0, split_mb: 0, ..Default::default() };
         let mut c = Config::sample();
         c.destinations = vec![d("twitch", "horizontal", "env:TWITCH"), d("tiktok", "vertical", "clave:tiktok")];
         c.validate().unwrap();
@@ -1074,17 +2116,78 @@ mod tests {
     }
 
     #[test]
+    fn transition_priority_scene_then_canvas_then_general() {
+        let mut cfg = Config { transition_file: "general.mp4".into(), transition_cut_ms: 500, ..Config::default() };
+        let scene = cfg.scenes[0].id.clone();
+        assert_eq!(cfg.transition(&scene, "vertical"), cfg.general_transition());
+        cfg.canvases[1].transition = Some(Transition { kind: TransitionKind::Stinger, ms: 0, ..Default::default() });
+        let t = cfg.transition(&scene, "vertical");
+        assert_eq!((t.kind, t.file.as_str(), t.cut_ms), (TransitionKind::Stinger, "general.mp4", 500), "sin archivo, el de la general");
+        assert_eq!(cfg.transition(&scene, "horizontal").kind, TransitionKind::Fade);
+        cfg.scenes[0].transition = Some(Transition { kind: TransitionKind::Luma, ms: 900, file: "barrido.png".into(), ..Default::default() });
+        for canvas in ["horizontal", "vertical"] {
+            let t = cfg.transition(&scene, canvas);
+            assert_eq!((t.kind, t.ms, t.file.as_str(), t.cut_ms), (TransitionKind::Luma, 900, "barrido.png", 0));
+        }
+        assert!(!cfg.transition(&scene, "vertical").is_cut());
+        assert!(Transition { kind: TransitionKind::Fade, ms: 0, ..Default::default() }.is_cut());
+        assert!(!Transition { kind: TransitionKind::Stinger, ms: 0, ..Default::default() }.is_cut());
+        cfg.validate().unwrap();
+        cfg.scenes[0].transition.as_mut().unwrap().ms = MAX_TRANSITION_MS + 1;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn web_urls_are_masked_and_validated() {
         assert_eq!(mask_url("https://streamelements.com/overlay/abc123/SECRETO"), "https://streamelements.com/…");
         assert_eq!(mask_url("https://streamlabs.com/alert-box/v3/TOKEN?x=1"), "https://streamlabs.com/…");
         assert_eq!(mask_url("https://example.com/"), "https://example.com");
         assert_eq!(mask_url("sin-esquema"), "…");
-        let l = |url: &str, w| Layer { source: Visual::Web { url: url.into(), width: w, height: 1080 }, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, name: None };
+        let l = |url: &str, w| Layer { source: Visual::Web { url: url.into(), width: w, height: 1080 }, rect: None, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill: false, fx: VideoFx::default(), name: None };
         assert!(l("https://streamelements.com/overlay/x", 1920).validate().is_ok());
         assert!(l("javascript:alert(1)", 1920).validate().is_err());
         assert!(l("https://x.com/a", 8000).validate().is_err());
         let e = l("ftp://x.com/SECRETO", 1920).validate().unwrap_err();
         assert!(!e.contains("SECRETO"), "el error no enseña el token: {e}");
+    }
+
+    #[test]
+    fn validates_video_filters_and_keeps_old_layers() {
+        let ok = VideoFx {
+            color_key: Some(ColorKey { color: "#00FF00".into(), similarity: 0.3, smoothness: 0.1 }),
+            luma_key: Some(LumaKey { min: 0.1, max: 0.9, smoothness: 0.05 }),
+            sharpen: 0.5,
+            blur: 4.0,
+            pixelate: 8,
+            scroll: [30.0, -10.0],
+            lut: Some(Lut { path: "a.cube".into(), amount: 0.7 }),
+            mask: Some(Mask { path: "m.png".into(), luma: true }),
+            blend: BlendMode::Screen,
+            off: vec!["croma".into()],
+        };
+        ok.validate().unwrap();
+        for bad in [
+            VideoFx { luma_key: Some(LumaKey { min: 0.8, max: 0.2, smoothness: 0.0 }), ..ok.clone() },
+            VideoFx { blur: 17.0, ..ok.clone() },
+            VideoFx { sharpen: f32::NAN, ..ok.clone() },
+            VideoFx { pixelate: 300, ..ok.clone() },
+            VideoFx { scroll: [9000.0, 0.0], ..ok.clone() },
+            VideoFx { lut: Some(Lut { path: " ".into(), amount: 0.5 }), ..ok.clone() },
+            VideoFx { color_key: Some(ColorKey { color: "verde".into(), similarity: 0.3, smoothness: 0.1 }), ..ok.clone() },
+            VideoFx { off: vec!["otro".into()], ..ok.clone() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(!ok.on("croma") && ok.on("lut"));
+        assert_eq!(BlendMode::named("trama"), Some(BlendMode::Screen));
+        // una capa de antes no lleva `fx` ni `fill`, y una sin filtros tampoco los escribe
+        let l: Layer = serde_json::from_str(r#"{"source": {"type": "game"}}"#).unwrap();
+        assert!(l.fx.is_empty() && !l.fill);
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(!json.contains("fx") && !json.contains("fill"), "{json}");
+        let l2 = Layer { fx: ok.clone(), ..l };
+        let back: Layer = serde_json::from_str(&serde_json::to_string(&l2).unwrap()).unwrap();
+        assert_eq!(back.fx, ok);
     }
 
     #[test]

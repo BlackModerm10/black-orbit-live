@@ -38,13 +38,33 @@ pub struct MediaControl {
     pub paused: AtomicBool,
     /// Posición a la que saltar en ms (-1: ninguna); se atiende antes del siguiente fotograma.
     seek_ms: AtomicI64,
+    /// Archivos que saltar en la lista (+1 siguiente, -1 anterior); se atiende como `seek_ms`.
+    skip: AtomicI64,
     pub pos_ms: AtomicU64,
     pub dur_ms: AtomicU64,
+    /// Puesto en la lista del archivo que suena (en el orden en que suena).
+    pub item: AtomicU64,
 }
 
 impl MediaControl {
     pub fn seek(&self, ms: u64) {
         self.seek_ms.store(ms as i64, Ordering::Relaxed);
+    }
+
+    /// Al siguiente (`1`) o al anterior (`-1`) de la lista; da la vuelta en los extremos.
+    pub fn skip(&self, delta: i64) {
+        self.skip.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
+/// Baraja `v` (Fisher-Yates con xorshift): para el orden aleatorio no hace falta más.
+pub fn shuffle(v: &mut [usize]) {
+    let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
     }
 }
 
@@ -59,21 +79,27 @@ pub struct MediaFile {
 
 impl MediaFile {
     /// `on_frame(ancho, alto, BGRA de arriba abajo)` con cada fotograma a su hora; el audio (48 kHz estéreo
-    /// intercalado) se añade a `audio`. Con `repeat` vuelve a empezar al acabar; si no, se queda en el último fotograma.
-    pub fn start(path: &str, repeat: bool, audio: Arc<Mutex<VecDeque<f32>>>, on_frame: impl FnMut(u32, u32, &[u8]) + Send + 'static) -> Result<Self> {
+    /// intercalado) se añade a `audio`. Los archivos de `paths` suenan uno tras otro (en orden aleatorio con
+    /// `shuffle`); con `repeat`, al acabar el último se vuelve al primero; si no, se queda en el último fotograma.
+    /// Con `paused` se abre sin avanzar (un stinger precargado espera así a su transición).
+    pub fn start(paths: Vec<String>, repeat: bool, shuffle: bool, paused: bool, audio: Arc<Mutex<VecDeque<f32>>>, on_frame: impl FnMut(u32, u32, &[u8]) + Send + 'static) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (s, path) = (stop.clone(), path.to_string());
-        let control = Arc::new(MediaControl { seek_ms: AtomicI64::new(-1), ..Default::default() });
+        let s = stop.clone();
+        let control = Arc::new(MediaControl { seek_ms: AtomicI64::new(-1), paused: AtomicBool::new(paused), ..Default::default() });
         let c = control.clone();
+        let mut order: Vec<usize> = (0..paths.len()).collect();
+        if shuffle {
+            self::shuffle(&mut order);
+        }
         let thread = thread::spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
-            match open(&path) {
+            match paths.get(*order.first().unwrap_or(&0)).ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "la lista está vacía")).and_then(|p| open(p)) {
                 Ok(r) => {
                     let _ = tx.send(Ok((r.size, r.has_audio)));
                     c.dur_ms.store(r.dur_ms, Ordering::Relaxed);
-                    play(r, &path, repeat, &s, &c, &audio, on_frame);
+                    play(r, &paths, order, (repeat, shuffle), &s, &c, &audio, on_frame);
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -160,13 +186,32 @@ fn sleep_until(t: Instant, stop: &AtomicBool) -> bool {
     }
 }
 
-fn play(mut r: Reader, path: &str, repeat: bool, stop: &AtomicBool, control: &MediaControl, audio: &Mutex<VecDeque<f32>>, mut on_frame: impl FnMut(u32, u32, &[u8])) {
+#[allow(clippy::too_many_arguments)]
+fn play(mut r: Reader, paths: &[String], mut order: Vec<usize>, (repeat, shuffled): (bool, bool), stop: &AtomicBool, control: &MediaControl, audio: &Mutex<VecDeque<f32>>, mut on_frame: impl FnMut(u32, u32, &[u8])) {
     let mut px = Vec::new();
     let mut origin = Instant::now();
-    let streams = r.size.is_some() as usize + r.has_audio as usize;
     let (mut ended, mut end_ts) = (0usize, 0i64);
     let mut major: Vec<(u32, GUID)> = Vec::new();
+    // puesto en `order` del archivo que suena
+    let mut pos = 0usize;
+    let mut path = paths[order[0]].as_str();
     while !stop.load(Ordering::Relaxed) {
+        let skip = control.skip.swap(0, Ordering::Relaxed);
+        if skip != 0 {
+            // siguiente/anterior: desde el principio de ese archivo, con el reloj de ahora
+            let to = (pos as i64 + skip).rem_euclid(order.len() as i64) as usize;
+            match open(&paths[order[to]]) {
+                Ok(n) => (r, pos, path) = (n, to, paths[order[to]].as_str()),
+                Err(e) => log::warn!("{}: no se pudo abrir ({e})", paths[order[to]]),
+            }
+            (origin, ended, end_ts) = (Instant::now(), 0, 0);
+            major.clear();
+            audio.lock().unwrap().clear();
+            control.pos_ms.store(0, Ordering::Relaxed);
+            control.dur_ms.store(r.dur_ms, Ordering::Relaxed);
+            control.item.store(pos as u64, Ordering::Relaxed);
+            continue;
+        }
         let seek = control.seek_ms.swap(-1, Ordering::Relaxed);
         if seek >= 0 {
             // el lector salta al fotograma clave anterior: lo que quede antes llega tarde y se salta solo
@@ -200,32 +245,44 @@ fn play(mut r: Reader, path: &str, repeat: bool, stop: &AtomicBool, control: &Me
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             ended += 1;
-            if ended < streams {
+            if ended < r.size.is_some() as usize + r.has_audio as usize {
                 continue;
             }
             if control.dur_ms.load(Ordering::Relaxed) == 0 {
                 control.dur_ms.store(end_ts.max(0) as u64 / 10_000, Ordering::Relaxed);
             }
-            if !repeat {
-                // la capa se queda con el último fotograma hasta que se pida volver a empezar o ir a otro punto
-                while !stop.load(Ordering::Relaxed) && control.seek_ms.load(Ordering::Relaxed) < 0 {
+            let next = if pos + 1 < order.len() { Some(pos + 1) } else { repeat.then_some(0) };
+            let Some(next) = next else {
+                // la capa se queda con el último fotograma hasta que se pida volver a empezar, ir a otro punto u otro archivo
+                while !stop.load(Ordering::Relaxed) && control.seek_ms.load(Ordering::Relaxed) < 0 && control.skip.load(Ordering::Relaxed) == 0 {
                     thread::sleep(Duration::from_millis(50));
                 }
                 continue;
-            }
-            // otra vuelta: se reabre (más simple que buscar el principio) y el reloj sigue donde acabó
+            };
+            // el siguiente (u otra vuelta: se reabre, más simple que buscar el principio) y el reloj sigue donde acabó
             let at = origin + Duration::from_nanos(end_ts.max(0) as u64 * 100);
             if !sleep_until(at, stop) {
                 return;
             }
-            match open(path) {
-                Ok(n) => r = n,
+            if next == 0 && shuffled && order.len() > 2 {
+                // otra vuelta en otro orden, sin repetir seguido el que acaba de sonar
+                let last = order[pos];
+                shuffle(&mut order);
+                if order[0] == last {
+                    order.swap(0, 1);
+                }
+            }
+            match open(&paths[order[next]]) {
+                Ok(n) => (r, pos, path) = (n, next, paths[order[next]].as_str()),
                 Err(e) => {
-                    log::warn!("{path}: no se pudo volver a empezar ({e})");
+                    log::warn!("{}: no se pudo abrir ({e})", paths[order[next]]);
                     return;
                 }
             }
             (origin, ended, end_ts) = (at, 0, 0);
+            major.clear();
+            control.dur_ms.store(r.dur_ms, Ordering::Relaxed);
+            control.item.store(pos as u64, Ordering::Relaxed);
             continue;
         }
         let Some(sample) = sample else { continue };

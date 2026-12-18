@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black Orbit · Control remoto</title>
+<style>
+  body { margin: 0; font: 16px system-ui, sans-serif; background: #0e0d14; color: #e8e6f0; }
+  main { max-width: 520px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 4px 0 12px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #8c88a0; margin: 20px 0 8px; }
+  button, input { font: inherit; border-radius: 10px; border: 1px solid #2c2a3a; padding: 12px; }
+  input { width: 100%; box-sizing: border-box; background: #17151f; color: inherit; }
+  button { background: #1d1b28; color: inherit; min-height: 48px; }
+  button.on { background: #7c6cf2; border-color: #7c6cf2; color: #fff; }
+  button.live { background: #e0475b; border-color: #e0475b; color: #fff; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+  .wide { width: 100%; margin-bottom: 8px; }
+  #msg { min-height: 1.4em; color: #f0b44c; font-size: 14px; }
+  #panel { display: none; }
+  .bar { font-size: 13px; color: #8c88a0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Black Orbit · Control remoto</h1>
+  <form id="login">
+    <input id="pw" type="password" autocomplete="current-password" placeholder="Contraseña (Ajustes › Control remoto)">
+    <button class="wide" style="margin-top:8px">Conectar</button>
+  </form>
+  <div id="msg"></div>
+  <div id="panel">
+    <div class="bar" id="bar"></div>
+    <h2>Escenas</h2>
+    <div class="grid" id="scenes"></div>
+    <h2>Directo</h2>
+    <button class="wide" id="stream"></button>
+    <button class="wide" id="rec"></button>
+    <button class="wide" id="replay">Guardar replay</button>
+    <h2>Audio</h2>
+    <div class="grid" id="audio"></div>
+  </div>
+</main>
+<script>
+"use strict";
+// SHA-256 propio: en http:// (la IP del PC en la wifi) el navegador no ofrece crypto.subtle
+const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+const ror = (x, n) => (x >>> n) | (x << (32 - n));
+function sha256hex(text) {
+  const bytes = new TextEncoder().encode(text), l = bytes.length, n = ((l + 9 + 63) >> 6) << 6;
+  const m = new Uint8Array(n); m.set(bytes); m[l] = 0x80;
+  const dv = new DataView(m.buffer);
+  dv.setUint32(n - 8, Math.floor(l / 0x20000000)); dv.setUint32(n - 4, (l * 8) >>> 0);
+  let h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const w = new Array(64);
+  for (let o = 0; o < n; o += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(o + i * 4) | 0;
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15], b = w[i - 2];
+      w[i] = (w[i - 16] + (ror(a, 7) ^ ror(a, 18) ^ (a >>> 3)) + w[i - 7] + (ror(b, 17) ^ ror(b, 19) ^ (b >>> 10))) | 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (hh + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      const t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h = h.map((x, i) => (x + [a, b, c, d, e, f, g, hh][i]) | 0);
+  }
+  return h.map(x => (x >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+const $ = id => document.getElementById(id);
+let ws = null, st = null;
+const say = t => { $("msg").textContent = t || ""; };
+const cmd = c => { if (ws) ws.send(JSON.stringify({ cmd: c })); };
+const refresh = () => { if (ws) ws.send(JSON.stringify({ get: "estado" })); };
+
+function button(text, cls, onclick) {
+  const b = document.createElement("button");
+  b.textContent = text; if (cls) b.className = cls; b.onclick = onclick;
+  return b;
+}
+
+function render() {
+  const s = st;
+  $("bar").textContent = `${s.fps} FPS · CPU ${s.cpu} %` + (s.gpu != null ? ` · GPU ${s.gpu} %` : "");
+  $("scenes").replaceChildren(...s.escenas.map(n => button(n, n === s.escena ? "on" : "", () => cmd("escena " + n))));
+  const streams = s.destinos.filter(d => d.emision), recs = s.destinos.filter(d => !d.emision);
+  const stream = $("stream");
+  stream.style.display = streams.length ? "" : "none";
+  stream.textContent = s.en_directo ? "Detener transmisión" : "Iniciar transmisión";
+  stream.className = "wide" + (s.en_directo ? " live" : "");
+  stream.onclick = () => {
+    // como el botón de la app: solo los destinos incluidos y con clave
+    const ids = s.en_directo ? streams.filter(d => d.en_directo) : streams.filter(d => d.incluido);
+    if (!ids.length) say("Ningún destino incluido en «Iniciar transmisión»");
+    if (s.en_directo || confirm(`¿Empezar a emitir a ${ids.length} destino(s)?`)) ids.forEach(d => cmd((s.en_directo ? "parar " : "iniciar ") + d.id));
+  };
+  const rec = $("rec");
+  rec.style.display = recs.length ? "" : "none";
+  rec.textContent = s.grabando ? "Detener grabación" : "Iniciar grabación";
+  rec.className = "wide" + (s.grabando ? " live" : "");
+  rec.onclick = () => recs.filter(d => d.en_directo === s.grabando).forEach(d => cmd((s.grabando ? "parar " : "iniciar ") + d.id));
+  $("replay").style.display = s.replay ? "" : "none";
+  $("audio").replaceChildren(...s.audio.map(a => button(a.id + (a.silenciado ? " · silenciado" : ""), a.silenciado ? "live" : "", () => cmd("silenciar " + a.id))));
+}
+
+$("replay").onclick = () => cmd("guardar");
+$("login").onsubmit = ev => {
+  ev.preventDefault();
+  if (ws) ws.close();
+  const pw = $("pw").value;
+  say("Conectando…");
+  const sock = new WebSocket(`ws://${location.host}/`);
+  ws = null;
+  sock.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.reto) { sock.send(JSON.stringify({ auth: sha256hex(pw + m.reto) })); return; }
+    if (m.error) { say(m.error); return; }
+    if (m.ok && !ws) { ws = sock; say(""); $("login").style.display = "none"; $("panel").style.display = "block"; refresh(); return; }
+    if (m.ok) { setTimeout(refresh, 400); return; }
+    if (m.estado) { st = m.estado; render(); return; }
+    if (m.evento) refresh();
+  };
+  sock.onclose = () => {
+    if (ws === sock) { say("Conexión cerrada"); $("login").style.display = ""; $("panel").style.display = "none"; ws = null; }
+  };
+};
+setInterval(() => { if (ws) refresh(); }, 3000);
+</script>
+</body>
+</html>

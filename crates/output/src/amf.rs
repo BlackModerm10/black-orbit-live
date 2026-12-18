@@ -7,6 +7,8 @@ pub enum Amf {
     Str(String),
     Object(Vec<(String, Amf)>),
     EcmaArray(Vec<(String, Amf)>),
+    /// Solo se envía (el `fourCcList` de Enhanced RTMP).
+    StrictArray(Vec<Amf>),
     Null,
 }
 
@@ -58,6 +60,13 @@ fn write(o: &mut Vec<u8>, v: &Amf) {
             o.push(8);
             o.extend((p.len() as u32).to_be_bytes());
             props(o, p);
+        }
+        Amf::StrictArray(v) => {
+            o.push(0x0A);
+            o.extend((v.len() as u32).to_be_bytes());
+            for x in v {
+                write(o, x);
+            }
         }
         Amf::Null => o.push(5),
     }

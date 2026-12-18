@@ -5,7 +5,7 @@ mod sources;
 
 use std::{ffi::c_void, sync::Mutex};
 
-pub use sources::{load_image, render_text};
+pub use sources::{Lut, decode_image, load_image, load_lut, parse_cube, render_text};
 
 use windows::{
     Win32::{
@@ -26,6 +26,8 @@ pub struct Texture {
     pub srv: ID3D11ShaderResourceView,
     pub rtv: ID3D11RenderTargetView,
     pub size: (u32, u32),
+    /// Tiene la cadena de mipmaps (imágenes fijas, ver `from_bgra_mips`).
+    pub mips: bool,
 }
 
 // El dispositivo se crea con protección multihilo (ver encode::create_device).
@@ -51,7 +53,7 @@ impl Texture {
             device.CreateShaderResourceView(tex, None, Some(&mut srv))?;
             device.CreateRenderTargetView(tex, None, Some(&mut rtv))?;
         }
-        Ok(Self { tex: tex.unwrap(), srv: srv.unwrap(), rtv: rtv.unwrap(), size: (width, height) })
+        Ok(Self { tex: tex.unwrap(), srv: srv.unwrap(), rtv: rtv.unwrap(), size: (width, height), mips: false })
     }
 
     /// Copia los píxeles BGRA a memoria (lento: solo para fotos y tests, nunca por fotograma).
@@ -75,7 +77,7 @@ impl Texture {
             device.CreateTexture2D(&desc, None, Some(&mut st))?;
             let st = st.unwrap();
             let ctx = device.GetImmediateContext()?;
-            ctx.CopyResource(&st, &self.tex);
+            ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, &self.tex, 0, None); // solo el nivel 0 si tiene mipmaps
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             for y in 0..h as usize {
@@ -125,6 +127,47 @@ pub struct Layer<'a> {
     pub key: Option<([f32; 3], [f32; 3])>,
     /// Esquinas redondeadas y marco: radio y grosor en píxeles del lienzo, y color del marco (RGBA 0–1).
     pub frame: Option<(f32, f32, [f32; 4])>,
+    pub fx: Effects<'a>,
+}
+
+/// Cómo se mezcla una capa con lo de debajo. Con estados de blend fijos de D3D11 sobre alfa premultiplicado:
+/// sumar (ONE, ONE), multiplicar (DEST_COLOR, INV_SRC_ALPHA), trama (INV_DEST_COLOR, ONE), restar (REV_SUBTRACT),
+/// aclarar y oscurecer (MAX y MIN, que ignoran los factores: con opacidad parcial se aproximan; en oscurecer lo
+/// transparente se pinta blanco en el sombreador para que no oscurezca).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Subtract,
+    Lighten,
+    Darken,
+}
+
+/// Filtros de vídeo de una capa (todo apagado por defecto: el sombreador se salta lo que no se usa).
+#[derive(Clone, Copy, Default)]
+pub struct Effects<'a> {
+    /// Color key por distancia RGB: color (0–1), similitud y suavizado.
+    pub color_key: Option<([f32; 3], f32, f32)>,
+    /// Luma key: mínimo, máximo y suavizado (0–1).
+    pub luma_key: Option<[f32; 3]>,
+    /// Nitidez 0–1.
+    pub sharpen: f32,
+    /// Radio del desenfoque en píxeles de la fuente (hasta 16).
+    pub blur: f32,
+    /// Lado del bloque de pixelado en píxeles de la fuente (≤ 1 = sin).
+    pub pixelate: f32,
+    /// Desplazamiento continuo en píxeles de la fuente por segundo.
+    pub scroll: [f32; 2],
+    /// LUT e intensidad (0–1).
+    pub lut: Option<(&'a Lut, f32)>,
+    /// Imagen que recorta la capa (estirada a su rectángulo) y si usa su luminancia en vez del alfa.
+    pub mask: Option<(&'a Texture, bool)>,
+    /// Barrido luma (TRA-06) con la máscara: avance 0–1 y suavizado del borde (0–1); lo oscuro aparece antes.
+    pub wipe: Option<(f32, f32)>,
+    pub blend: Blend,
 }
 
 /// Sin corrección de color.
@@ -134,7 +177,7 @@ impl<'a> Layer<'a> {
     /// La fuente entera en `dest`.
     pub fn full(source: &'a Texture, dest: RECT) -> Self {
         let crop = RECT { left: 0, top: 0, right: source.size.0 as i32, bottom: source.size.1 as i32 };
-        Self { source, crop, dest, opacity: 1.0, opaque: false, rotation: 0.0, flip: false, adjust: NO_ADJUST, key: None, frame: None }
+        Self { source, crop, dest, opacity: 1.0, opaque: false, rotation: 0.0, flip: false, adjust: NO_ADJUST, key: None, frame: None, fx: Effects::default() }
     }
 }
 
@@ -150,10 +193,18 @@ struct Consts {
     key: [f32; 4],       // similitud, suavizado, quitar reflejo
     shape: [f32; 4],     // ancho y alto de la capa en píxeles, radio de las esquinas, grosor del marco
     border: [f32; 4],    // color del marco, premultiplicado
+    ck_color: [f32; 4],  // color key: rgb y w = 1 si hay
+    fx0: [f32; 4],       // color key similitud y suavizado, luma key (1 = sí), nitidez
+    luma: [f32; 4],      // luma key mín., máx., suavizado
+    fx1: [f32; 4],       // desenfoque (px), pixelado (px), mip a usar (0 = bicúbico), 1 = oscurecer
+    scroll: [f32; 4],    // desplazamiento (fracción de la parte visible) y w = 1 si desplaza
+    fx2: [f32; 4],       // intensidad de la LUT, máscara (1 alfa, 2 luminancia), lado de la LUT
+    fx3: [f32; 4],       // barrido luma: avance, suavizado y z = 1 si hay
 }
 
 const SHADER: &str = r#"
-cbuffer C : register(b0) { float4 p01; float4 p23; float4 uv; float opacity; float opaque; float2 texSize; float4 adj; float4 keyColor; float4 key; float4 shape; float4 border; };
+cbuffer C : register(b0) { float4 p01; float4 p23; float4 uv; float opacity; float opaque; float2 texSize; float4 adj; float4 keyColor; float4 key; float4 shape; float4 border;
+    float4 ckColor; float4 fx0; float4 luma; float4 fx1; float4 scroll; float4 fx2; float4 fx3; };
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 t : TEXCOORD1; };
 V vs(uint id : SV_VertexID) {
     float2 t = float2(id & 1, id >> 1);
@@ -165,7 +216,10 @@ V vs(uint id : SV_VertexID) {
     return o;
 }
 Texture2D tex : register(t0);
-SamplerState smp : register(s0);
+Texture2D mask : register(t1);
+Texture3D lut : register(t2);
+SamplerState smp : register(s0); // con repetición si la capa se desplaza
+SamplerState clampSmp : register(s1);
 
 // Bicúbico Catmull-Rom con 9 lecturas bilineales (en vez de 16). A escala 1:1 devuelve el píxel exacto.
 float4 bicubic(float2 uv) {
@@ -193,9 +247,45 @@ float4 bicubic(float2 uv) {
     return c;
 }
 
+// Desenfoque gaussiano (sigma = r/2) con 8x8 lecturas bilineales separadas r/4 px: cada una ya promedia 2x2 píxeles.
+// shortcut: con radio > 8 px los huecos entre lecturas dejan algo de grano en bordes duros; pasar a dos pasadas separables si molesta
+float4 blur(float2 uv, float r) {
+    float s = r / 4;
+    float4 acc = 0;
+    float wsum = 0;
+    [unroll] for (int y = 0; y < 8; y++) {
+        [unroll] for (int x = 0; x < 8; x++) {
+            float2 o = (float2(x, y) - 3.5) * s;
+            float w = exp(-dot(o, o) / (0.5 * r * r));
+            acc += tex.SampleLevel(smp, uv + o / texSize, 0) * w;
+            wsum += w;
+        }
+    }
+    return acc / wsum;
+}
+
 // Las texturas guardan alfa premultiplicado: así el filtrado no deja halos oscuros en los bordes transparentes.
+// Cada filtro va en una rama uniforme ([branch]): una capa que no lo usa no paga sus lecturas.
 float4 ps(V i) : SV_Target {
-    float4 c = bicubic(i.uv);
+    float2 st = i.uv;
+    [branch] if (scroll.w > 0) {
+        // se repite dentro de la parte recortada
+        float2 span = uv.zw - uv.xy;
+        st = uv.xy + frac((st - uv.xy) / span + scroll.xy) * span;
+    }
+    [branch] if (fx1.y > 1) st = (floor(st * texSize / fx1.y) + 0.5) * fx1.y / texSize;
+    float4 c;
+    [branch] if (fx1.x > 0) c = blur(st, fx1.x);
+    else [branch] if (fx1.y > 1) c = tex.SampleLevel(smp, st, 0);
+    else [branch] if (fx1.z > 0) c = tex.SampleLevel(smp, st, fx1.z); // trilineal al reducir más de 2x
+    else c = bicubic(st);
+    [branch] if (fx0.w > 0) {
+        // máscara de enfoque: se resta el promedio de los 4 vecinos
+        float2 d = 1 / texSize;
+        float4 n = tex.SampleLevel(smp, st + float2(d.x, 0), 0) + tex.SampleLevel(smp, st - float2(d.x, 0), 0)
+                 + tex.SampleLevel(smp, st + float2(0, d.y), 0) + tex.SampleLevel(smp, st - float2(0, d.y), 0);
+        c += (c - n * 0.25) * fx0.w * 2;
+    }
     c.a = max(c.a, opaque);
     c = clamp(c, 0, 1); // Catmull-Rom se pasa un poco de rango en los bordes duros
     c.rgb = min(c.rgb, c.a);
@@ -211,6 +301,17 @@ float4 ps(V i) : SV_Target {
         rgb = lerp(rgb, lerp(gray, rgb, spill), key.z);
         c = float4(rgb, 1) * (c.a * a);
     }
+    // color key: como el chroma, pero por distancia en RGB
+    [branch] if (ckColor.w > 0 && c.a > 0) {
+        float d = distance(c.rgb / c.a, ckColor.rgb);
+        c *= saturate((d - fx0.x) / max(fx0.y, 0.0001));
+    }
+    // luma key: se queda lo que tiene la luminancia entre mín. y máx., con borde suave
+    [branch] if (fx0.z > 0 && c.a > 0) {
+        float l = dot(c.rgb / c.a, float3(0.2126, 0.7152, 0.0722));
+        float s = max(luma.z, 0.0001);
+        c *= smoothstep(luma.x - s, luma.x, l) * (1 - smoothstep(luma.y, luma.y + s, l));
+    }
     // corrección de color sobre el color sin premultiplicar (si no, oscurecería los bordes semitransparentes)
     if (any(adj != float4(0, 1, 1, 1)) && c.a > 0) {
         float3 rgb = c.rgb / c.a;
@@ -218,6 +319,11 @@ float4 ps(V i) : SV_Target {
         rgb = (rgb - 0.5) * adj.y + 0.5 + adj.x;
         rgb = lerp(dot(rgb, float3(0.2126, 0.7152, 0.0722)), rgb, adj.z);
         c.rgb = saturate(rgb) * c.a;
+    }
+    [branch] if (fx2.x > 0 && c.a > 0) {
+        float3 rgb = saturate(c.rgb / c.a);
+        float3 g = lut.SampleLevel(clampSmp, rgb * (fx2.z - 1) / fx2.z + 0.5 / fx2.z, 0).rgb;
+        c.rgb = lerp(rgb, g, fx2.x) * c.a;
     }
     // esquinas redondeadas y marco: distancia con signo al borde del rectángulo redondeado, en píxeles,
     // con 1 px de suavizado; el marco va por dentro del borde
@@ -232,7 +338,18 @@ float4 ps(V i) : SV_Target {
         }
         c *= saturate(0.5 - d);
     }
-    return c * opacity;
+    // máscara de imagen, estirada al rectángulo de la capa
+    [branch] if (fx2.y > 0) {
+        float4 m = mask.SampleLevel(clampSmp, i.t, 0);
+        float l = dot(m.rgb, float3(0.2126, 0.7152, 0.0722));
+        // barrido luma: el umbral recorre 0..1+suavizado, así empieza con todo fuera y acaba con todo dentro
+        if (fx3.z > 0) c *= smoothstep(l, l + fx3.y, fx3.x * (1 + fx3.y));
+        else c *= fx2.y > 1.5 ? l : m.a;
+    }
+    c *= opacity;
+    // oscurecer (MIN): lo transparente se vuelve blanco para no oscurecer lo de debajo
+    [branch] if (fx1.w > 0) c.rgb += 1 - c.a;
+    return c;
 }
 "#;
 
@@ -242,8 +359,13 @@ pub struct Compositor {
     ps: ID3D11PixelShader,
     consts: ID3D11Buffer,
     sampler: ID3D11SamplerState,
-    blend: ID3D11BlendState,
+    /// Igual pero repitiendo la textura: para el desplazamiento continuo.
+    wrap: ID3D11SamplerState,
+    /// Uno por modo de `Blend`, en su orden.
+    blends: Vec<ID3D11BlendState>,
     raster: ID3D11RasterizerState,
+    /// Reloj del desplazamiento continuo.
+    start: std::time::Instant,
 }
 
 unsafe impl Send for Compositor {}
@@ -252,7 +374,8 @@ impl Compositor {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
         let ps_code = compile(s!("ps"), s!("ps_4_0"))?;
-        let (mut vs, mut ps, mut consts, mut sampler, mut blend, mut raster) = (None, None, None, None, None, None);
+        let (mut vs, mut ps, mut consts, mut sampler, mut wrap, mut raster) = (None, None, None, None, None, None);
+        let mut blends = Vec::new();
         unsafe {
             device.CreateVertexShader(blob(&vs_code), None, Some(&mut vs))?;
             device.CreatePixelShader(blob(&ps_code), None, Some(&mut ps))?;
@@ -264,7 +387,7 @@ impl Compositor {
                 ..Default::default()
             };
             device.CreateBuffer(&cb, None, Some(&mut consts))?;
-            // shortcut: bicúbico basta hasta reducir a la mitad; para reducir más (4K → 720p) harían falta mipmaps
+            // bicúbico hasta reducir a la mitad; las imágenes con mipmaps usan el trilineal al reducir más
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -274,18 +397,34 @@ impl Compositor {
                 ..Default::default()
             };
             device.CreateSamplerState(&sd, Some(&mut sampler))?;
-            let mut bd = D3D11_BLEND_DESC::default();
-            bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            device.CreateBlendState(&bd, Some(&mut blend))?;
+            let wd = D3D11_SAMPLER_DESC { AddressU: D3D11_TEXTURE_ADDRESS_WRAP, AddressV: D3D11_TEXTURE_ADDRESS_WRAP, ..sd };
+            device.CreateSamplerState(&wd, Some(&mut wrap))?;
+            // en el orden de `Blend`; el alfa siempre se compone como en normal
+            use D3D11_BLEND_OP_ADD as ADD;
+            for (src, dst, op) in [
+                (D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, ADD),
+                (D3D11_BLEND_ONE, D3D11_BLEND_ONE, ADD),
+                (D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, ADD),
+                (D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_ONE, ADD),
+                (D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT), // destino - fuente
+                (D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX),
+                (D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN),
+            ] {
+                let mut bd = D3D11_BLEND_DESC::default();
+                bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    SrcBlend: src,
+                    DestBlend: dst,
+                    BlendOp: op,
+                    SrcBlendAlpha: D3D11_BLEND_ONE,
+                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                    BlendOpAlpha: ADD,
+                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+                let mut b = None;
+                device.CreateBlendState(&bd, Some(&mut b))?;
+                blends.push(b.unwrap());
+            }
             let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
             device.CreateRasterizerState(&rd, Some(&mut raster))?;
         }
@@ -295,8 +434,10 @@ impl Compositor {
             ps: ps.unwrap(),
             consts: consts.unwrap(),
             sampler: sampler.unwrap(),
-            blend: blend.unwrap(),
+            wrap: wrap.unwrap(),
+            blends,
             raster: raster.unwrap(),
+            start: std::time::Instant::now(),
         })
     }
 
@@ -307,7 +448,7 @@ impl Compositor {
         unsafe {
             c.ClearRenderTargetView(&canvas.rtv, &background);
             c.OMSetRenderTargets(Some(&[Some(canvas.rtv.clone())]), None);
-            c.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+            c.OMSetBlendState(&self.blends[0], None, 0xffff_ffff);
             c.RSSetState(&self.raster);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: cw, Height: ch, MaxDepth: 1.0, ..Default::default() }]));
             c.IASetInputLayout(None);
@@ -316,8 +457,10 @@ impl Compositor {
             c.PSSetShader(&self.ps, None);
             c.VSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
             c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
-            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone()), Some(self.sampler.clone())]));
         }
+        let secs = self.start.elapsed().as_secs_f64();
+        let (mut blend, mut wrapping) = (Blend::Normal, false);
         for l in layers {
             let (sw, sh) = (l.source.size.0 as f32, l.source.size.1 as f32);
             let d = l.dest;
@@ -332,6 +475,15 @@ impl Compositor {
             }
             let (u0, u1) = (l.crop.left as f32 / sw, l.crop.right as f32 / sw);
             let (u0, u1) = if l.flip { (u1, u0) } else { (u0, u1) };
+            let fx = &l.fx;
+            let (crop_w, crop_h) = ((l.crop.right - l.crop.left) as f64, (l.crop.bottom - l.crop.top) as f64);
+            // el desplazamiento se calcula aquí en f64 y en vueltas (0..1): en f32, tras horas, perdería precisión
+            let scrolling = fx.scroll != [0.0; 2];
+            let turn = |speed: f32, span: f64| (speed as f64 * secs / span.max(1.0)).rem_euclid(1.0) as f32;
+            let scroll = if scrolling { [turn(fx.scroll[0], crop_w), turn(fx.scroll[1], crop_h), 0.0, 1.0] } else { [0.0; 4] };
+            // mip que toca si se reduce más de 2x (con mipmaps); si no, bicúbico
+            let reduce = (crop_w / (hw as f64 * 2.0).max(1.0)).min(crop_h / (hh as f64 * 2.0).max(1.0));
+            let lod = if l.source.mips && reduce > 2.0 { reduce.log2() as f32 } else { 0.0 };
             let k = Consts {
                 pos,
                 uv: [u0, l.crop.top as f32 / sh, u1, l.crop.bottom as f32 / sh],
@@ -343,19 +495,35 @@ impl Compositor {
                 key: l.key.map_or([0.0; 4], |(_, k)| [k[0], k[1], k[2], 0.0]),
                 shape: l.frame.map_or([0.0; 4], |(r, w, _)| [hw * 2.0, hh * 2.0, r, w]),
                 border: l.frame.map_or([0.0; 4], |(_, _, c)| [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]),
+                ck_color: fx.color_key.map_or([0.0; 4], |(c, _, _)| [c[0], c[1], c[2], 1.0]),
+                fx0: [fx.color_key.map_or(0.0, |k| k.1), fx.color_key.map_or(0.0, |k| k.2), fx.luma_key.map_or(0.0, |_| 1.0), fx.sharpen],
+                luma: fx.luma_key.map_or([0.0; 4], |k| [k[0], k[1], k[2], 0.0]),
+                fx1: [fx.blur, fx.pixelate, lod, if fx.blend == Blend::Darken { 1.0 } else { 0.0 }],
+                scroll,
+                fx2: [fx.lut.map_or(0.0, |l| l.1), fx.mask.map_or(0.0, |m| if m.1 { 2.0 } else { 1.0 }), fx.lut.map_or(0.0, |l| l.0.size as f32), 0.0],
+                fx3: fx.wipe.filter(|_| fx.mask.is_some()).map_or([0.0; 4], |(p, s)| [p, s.max(0.001), 1.0, 0.0]),
             };
             unsafe {
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
                 c.Map(&self.consts, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
                 std::ptr::write(m.pData as *mut Consts, k);
                 c.Unmap(&self.consts, 0);
-                c.PSSetShaderResources(0, Some(&[Some(l.source.srv.clone())]));
+                // los estados solo se cambian cuando cambian (casi todas las capas van en normal y sin desplazar)
+                if fx.blend != blend {
+                    blend = fx.blend;
+                    c.OMSetBlendState(&self.blends[blend as usize], None, 0xffff_ffff);
+                }
+                if scrolling != wrapping {
+                    wrapping = scrolling;
+                    c.PSSetSamplers(0, Some(&[Some(if wrapping { &self.wrap } else { &self.sampler }.clone())]));
+                }
+                c.PSSetShaderResources(0, Some(&[Some(l.source.srv.clone()), fx.mask.map(|m| m.0.srv.clone()), fx.lut.map(|l| l.0.srv.clone())]));
                 c.Draw(4, 0);
             }
         }
         unsafe {
             // soltar fuente y lienzo: la captura copia sobre la fuente y el conversor lee el lienzo
-            c.PSSetShaderResources(0, Some(&[None]));
+            c.PSSetShaderResources(0, Some(&[None, None, None]));
             c.OMSetRenderTargets(None, None);
         }
         Ok(())
@@ -508,7 +676,7 @@ mod tests {
 
     #[test]
     fn consts_match_hlsl_layout() {
-        assert_eq!(size_of::<Consts>(), 144); // múltiplo de 16, como exige un constant buffer
+        assert_eq!(size_of::<Consts>(), 256); // múltiplo de 16, como exige un constant buffer
     }
 
     fn pixel(t: &Texture, x: u32, y: u32) -> [u8; 4] {
@@ -563,6 +731,57 @@ mod tests {
         let (l, r) = (pixel(&canvas, 0, 0), pixel(&canvas, 3, 0));
         assert!(l[2] > 200 && l[0] < 60, "el rojo se queda: {l:?}");
         assert!(r[0] > 200 && r[1] < 60, "el verde se vuelve transparente y se ve el fondo azul: {r:?}");
+    }
+
+    #[test]
+    #[ignore = "usa la GPU"]
+    fn video_filters_and_blend_modes() {
+        let (device, _) = encode::create_device().unwrap();
+        let comp = Compositor::new(&device).unwrap();
+        let canvas = Texture::new(&device, 4, 1).unwrap();
+        let full = RECT { left: 0, top: 0, right: 4, bottom: 1 };
+        // negro a la izquierda, blanco a la derecha, sobre fondo azul
+        let bw = Texture::from_bgra(&device, 2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let draw = |fx: Effects| {
+            comp.draw(&canvas, blue, &[Layer { fx, ..Layer::full(&bw, full) }]).unwrap();
+            (pixel(&canvas, 0, 0), pixel(&canvas, 3, 0))
+        };
+        let (l, r) = draw(Effects { luma_key: Some([0.2, 1.0, 0.05]), ..Default::default() });
+        assert!(l[0] > 200 && l[2] < 60 && r[1] > 200, "luma key: el negro se va: {l:?} {r:?}");
+        let (l, r) = draw(Effects { color_key: Some(([1.0; 3], 0.2, 0.05)), ..Default::default() });
+        assert!(l[0] < 60 && r[0] > 200 && r[1] < 60, "color key: el blanco se va: {l:?} {r:?}");
+        let (l, r) = draw(Effects { blend: Blend::Multiply, ..Default::default() });
+        assert!(l[0] < 60 && r == [255, 0, 0, 255], "multiplicar: {l:?} {r:?}");
+        let (l, r) = draw(Effects { blend: Blend::Add, ..Default::default() });
+        assert!(l[0] > 200 && l[1] < 60 && r[1] > 200, "sumar: {l:?} {r:?}");
+        let (l, r) = draw(Effects { blend: Blend::Darken, ..Default::default() });
+        assert!(l[0] < 60 && r == [255, 0, 0, 255], "oscurecer: {l:?} {r:?}");
+        let (_, r) = draw(Effects { blend: Blend::Subtract, ..Default::default() });
+        assert!(r[0] < 60, "restar: blanco quita el azul: {r:?}");
+        let (l, r) = draw(Effects { pixelate: 2.0, ..Default::default() });
+        assert_eq!(l, r, "pixelado de 2 px: un solo bloque");
+        let (l, _) = draw(Effects { blur: 2.0, ..Default::default() });
+        assert!(l[1] > 20, "desenfoque: el negro se aclara junto al blanco: {l:?}");
+        let mask = Texture::from_bgra(&device, 2, 1, &[0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        let (l, r) = draw(Effects { mask: Some((&mask, false)), ..Default::default() });
+        assert!(l[0] > 200 && r[1] > 200, "máscara: la izquierda se recorta: {l:?} {r:?}");
+        // barrido luma a mitad: donde la máscara es negra la capa (negra) ya se ve; donde es blanca, aún el fondo azul
+        let (l, r) = draw(Effects { mask: Some((&mask, true)), wipe: Some((0.5, 0.1)), ..Default::default() });
+        assert!(l[0] < 60 && r[0] > 200 && r[1] < 60, "barrido luma: {l:?} {r:?}");
+        // un 64x64 a 4x1 usa los mipmaps sin fallar
+        let big = Texture::from_bgra_mips(&device, 64, 64, &[255; 64 * 64 * 4]).unwrap();
+        comp.draw(&canvas, blue, &[Layer::full(&big, full)]).unwrap();
+        assert_eq!(pixel(&canvas, 1, 0), [255; 4]);
+        let path = std::env::temp_dir().join(format!("msa-lutfx-{}.cube", std::process::id()));
+        // LUT que invierte
+        std::fs::write(&path, "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n").unwrap();
+        let lut = load_lut(&device, path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (l, r) = draw(Effects { lut: Some((&lut, 1.0)), ..Default::default() });
+        assert!(l[0] > 200 && l[1] > 200 && r[1] < 60, "LUT invertida: {l:?} {r:?}");
+        let (l, r) = draw(Effects { scroll: [1.0, 0.0], sharpen: 1.0, ..Default::default() });
+        assert!(l[3] == 255 && r[3] == 255, "desplazar y nitidez dibujan: {l:?} {r:?}");
     }
 
     #[test]

@@ -36,7 +36,7 @@ Tus ajustes se guardan en `%APPDATA%\Black Orbit Live\blackorbit.json`, y las cl
 
 ## Compilar desde el código
 
-Necesitas [Rust](https://www.rust-lang.org/tools/install) (Rust 1.88 o posterior) en Windows.
+Necesitas [Rust](https://www.rust-lang.org/tools/install) (Rust 1.95 o posterior, lo que pide egui 0.38) en Windows.
 
 ```powershell
 cargo build --release

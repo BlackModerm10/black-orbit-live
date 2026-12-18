@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Crop, Destination, Filter, MAX_DELAY_MS, MAX_VOLUME, Rect, Scene};
+use crate::config::{Config, Crop, Destination, FilterSlot, MAX_DELAY_MS, MAX_VOLUME, Rect, Scene};
 
 /// Un cambio de estado. Serializable: sirve igual para atajos, macros, WebSocket o guardarlo en un log.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -18,7 +18,13 @@ pub enum Action {
     /// Si `source` se oye en `target` (un destino o todos los destinos de un lienzo).
     SetRoute { source: String, target: String, heard: bool },
     /// La cadena entera: así deshacer es simplemente volver a la anterior.
-    SetFilters { source: String, filters: Vec<Filter> },
+    SetFilters { source: String, filters: Vec<FilterSlot> },
+    /// Oculta o muestra la fuente en el mezclador (MIX-12).
+    SetMixerHidden { source: String, hidden: bool },
+    /// Lleva la fuente al puesto `to` de la lista (MIX-14): el orden del mezclador.
+    MoveSource { source: String, to: usize },
+    /// Volumen propio de `source` en `scene` (MIX-13); `None` = el global.
+    SetSceneVolume { scene: String, source: String, volume: Option<f32> },
     SetScene { scene: String },
     /// Dónde va la capa `layer` (posición en la lista, de abajo arriba) de `canvas` en `scene` (DIN-01, DIN-03).
     /// `None` = el lienzo entero. Con `stretch`, la fuente ocupa el rectángulo exacto; si no, se encaja dentro.
@@ -32,6 +38,10 @@ pub enum Action {
     SetLayerColor { scene: String, canvas: String, layer: usize, color: Option<crate::ColorAdjust> },
     SetLayerKey { scene: String, canvas: String, layer: usize, key: Option<crate::ChromaKey> },
     SetLayerFrame { scene: String, canvas: String, layer: usize, frame: Option<crate::Frame> },
+    /// Los demás filtros de vídeo y el modo de fusión, todos juntos (deshacer vuelve a los anteriores).
+    SetLayerFx { scene: String, canvas: String, layer: usize, fx: crate::VideoFx },
+    /// Encajar (los dos `false`), estirar (`stretch`) o rellenar recortando (`fill`) (FVI-08).
+    SetLayerFit { scene: String, canvas: String, layer: usize, stretch: bool, fill: bool },
     /// Bloqueada en el editor (DIN-06).
     SetLayerLocked { scene: String, canvas: String, layer: usize, locked: bool },
     SetLayerHidden { scene: String, canvas: String, layer: usize, hidden: bool },
@@ -46,21 +56,53 @@ pub enum Action {
     SetDestinationOutput { id: String, kbps: Option<u32>, height: Option<u32>, fps: Option<u32> },
     /// Delay de una emisión en segundos (0 = sin delay); se aplica también en directo.
     SetDestinationDelay { id: String, secs: u32 },
-    /// Un destino nuevo en el puesto `at` (al final si no cabe). Empieza a funcionar al reabrir la app.
+    /// Dividir una grabación cada `minutes` o `mb` (0 = no); se aplica al iniciarla.
+    SetDestinationSplit { id: String, minutes: u32, mb: u32 },
+    /// Grabar a la vez que se emite (GRA-14).
+    SetRecordWithStream { on: bool },
+    /// Bitrate adaptativo, prioridad, códec y qué hacer al pararlo con delay pendiente, juntos.
+    SetDestinationOptions { id: String, adaptive: Option<bool>, priority: u8, codec: crate::config::VideoCodec, cut_on_stop: bool },
+    /// Los destinos apagados en el panel (los demás, encendidos): un interruptor o cargar un grupo (MUL-20).
+    SetOffDests { off: Vec<String> },
+    /// Todos los grupos de destinos (nombre → encendidos).
+    SetDestGroups { groups: std::collections::BTreeMap<String, Vec<String>> },
+    /// Todos los perfiles de delay (nombre → segundos; DEL-10).
+    SetDelayProfiles { profiles: std::collections::BTreeMap<String, u32> },
+    /// El delay de varios destinos a la vez (aplicar un perfil): un solo paso de deshacer.
+    SetDestinationDelays { delays: Vec<(String, u32)> },
+    /// Límite de subida total en kbps (0 = sin límite; MUL-15).
+    SetUploadLimit { kbps: u32 },
+    /// Un destino nuevo en el puesto `at` (al final si no cabe). Empieza a funcionar al reiniciar el motor.
     /// `muted_from`: fuentes de audio que estaban silenciadas en él (al deshacer un borrado vuelven a estarlo).
     AddDestination { dest: Destination, at: usize, #[serde(default)] muted_from: Vec<String> },
     RemoveDestination { id: String },
     /// Duración del fundido entre escenas (0 = corte).
     SetTransition { ms: u32 },
     SetTransitionKind { kind: crate::config::TransitionKind },
+    /// Vídeo del stinger o imagen del luma, punto de corte (ms) y suavizado (0–1) de la general; `None` = como está.
+    SetTransitionParams { file: Option<String>, cut_ms: Option<u32>, softness: Option<f32> },
+    /// Transición propia de un lienzo (TRA-10); `None` = la general.
+    SetCanvasTransition { id: String, transition: Option<crate::config::Transition> },
     /// Los chats que se leen, enteros.
     SetChat { chat: Vec<crate::config::ChatChannel> },
+    /// Las palabras que resaltan mensajes del chat, enteras.
+    SetChatHighlight { words: Vec<String> },
     /// Todas las automatizaciones.
     SetAutomations { automations: Vec<crate::config::Automation> },
-    /// FPS de los lienzos (1–240); el motor los usa al reabrir la app.
+    /// FPS de los lienzos (1–240); el motor los usa al reiniciar.
     SetFps { fps: u32 },
+    /// Resolución base de un lienzo (pares, 64–4096). Las fuentes no se reescalan, como en OBS; el motor la usa al reiniciarse.
+    SetCanvasSize { id: String, width: u32, height: u32 },
+    /// Escena de respaldo ante la pérdida de la captura (SEG-13); None la quita.
+    SetFallbackScene { scene: Option<String> },
     /// Todos los atajos (combinación → comando). Se registran al arrancar.
     SetHotkeys { hotkeys: std::collections::BTreeMap<String, String> },
+    /// Valor de un contador de los textos (`{contador:nombre}`); `None` = quitarlo.
+    SetCounter { name: String, value: Option<i64> },
+    /// Adelanto del audio en ms (0–300); cada destino lo toma al iniciarse.
+    SetAudioLead { ms: u32 },
+    /// Perfil de rendimiento (GAM-13): la vista previa cambia al momento; escalado y grabación, al reiniciar el motor.
+    SetPerfProfile { profile: crate::config::PerfProfile },
 }
 
 impl Action {
@@ -130,9 +172,36 @@ impl Action {
                 for f in filters {
                     f.validate()?;
                 }
+                cfg.check_ducking(source, filters)?;
                 let s = cfg.source_mut(source)?;
                 let old = std::mem::replace(&mut s.filters, filters.clone());
                 Ok(Action::SetFilters { source: source.clone(), filters: old })
+            }
+            Action::SetMixerHidden { source, hidden } => {
+                let old = std::mem::replace(&mut cfg.source_mut(source)?.hidden_in_mixer, *hidden);
+                Ok(Action::SetMixerHidden { source: source.clone(), hidden: old })
+            }
+            Action::MoveSource { source, to } => {
+                cfg.source_mut(source)?;
+                let from = cfg.audio.iter().position(|a| &a.id == source).unwrap();
+                let a = cfg.audio.remove(from);
+                cfg.audio.insert((*to).min(cfg.audio.len()), a);
+                Ok(Action::MoveSource { source: source.clone(), to: from })
+            }
+            Action::SetSceneVolume { scene, source, volume } => {
+                if let Some(v) = volume
+                    && !(0.0..=MAX_VOLUME).contains(v)
+                {
+                    return Err(format!("volumen fuera de rango: {v} (0–{MAX_VOLUME})"));
+                }
+                cfg.scene(scene)?;
+                cfg.source_mut(source)?;
+                let sc = cfg.scenes.iter_mut().find(|s| &s.id == scene).unwrap();
+                let old = match volume {
+                    Some(v) => sc.volumes.insert(source.clone(), *v),
+                    None => sc.volumes.remove(source),
+                };
+                Ok(Action::SetSceneVolume { scene: scene.clone(), source: source.clone(), volume: old })
             }
             Action::SetScene { scene } => {
                 cfg.scene(scene)?;
@@ -194,6 +263,16 @@ impl Action {
                 let old = std::mem::replace(&mut cfg.layer_mut(scene, canvas, *layer)?.key, key.clone());
                 Ok(Action::SetLayerKey { scene: scene.clone(), canvas: canvas.clone(), layer: *layer, key: old })
             }
+            Action::SetLayerFx { scene, canvas, layer, fx } => {
+                fx.validate()?;
+                let old = std::mem::replace(&mut cfg.layer_mut(scene, canvas, *layer)?.fx, fx.clone());
+                Ok(Action::SetLayerFx { scene: scene.clone(), canvas: canvas.clone(), layer: *layer, fx: old })
+            }
+            Action::SetLayerFit { scene, canvas, layer, stretch, fill } => {
+                let l = cfg.layer_mut(scene, canvas, *layer)?;
+                let old = (std::mem::replace(&mut l.stretch, *stretch), std::mem::replace(&mut l.fill, *fill));
+                Ok(Action::SetLayerFit { scene: scene.clone(), canvas: canvas.clone(), layer: *layer, stretch: old.0, fill: old.1 })
+            }
             Action::SetLayerFlip { scene, canvas, layer, flip } => {
                 let old = std::mem::replace(&mut cfg.layer_mut(scene, canvas, *layer)?.flip, *flip);
                 Ok(Action::SetLayerFlip { scene: scene.clone(), canvas: canvas.clone(), layer: *layer, flip: old })
@@ -236,6 +315,78 @@ impl Action {
                 }
                 Ok(Action::SetDestinationDelay { id: id.clone(), secs: old })
             }
+            Action::SetDestinationSplit { id, minutes, mb } => {
+                let d = cfg.destinations.iter_mut().find(|d| d.id == *id).ok_or(format!("no existe el destino «{id}»"))?;
+                let old = (std::mem::replace(&mut d.split_minutes, *minutes), std::mem::replace(&mut d.split_mb, *mb));
+                if let Err(e) = cfg.validate() {
+                    let d = cfg.destinations.iter_mut().find(|d| d.id == *id).unwrap();
+                    (d.split_minutes, d.split_mb) = old;
+                    return Err(e);
+                }
+                Ok(Action::SetDestinationSplit { id: id.clone(), minutes: old.0, mb: old.1 })
+            }
+            Action::SetRecordWithStream { on } => Ok(Action::SetRecordWithStream { on: std::mem::replace(&mut cfg.record_with_stream, *on) }),
+            Action::SetDestinationOptions { id, adaptive, priority, codec, cut_on_stop } => {
+                let d = cfg.destinations.iter_mut().find(|d| d.id == *id).ok_or(format!("no existe el destino «{id}»"))?;
+                let old = (std::mem::replace(&mut d.adaptive, *adaptive), std::mem::replace(&mut d.priority, *priority), std::mem::replace(&mut d.codec, *codec), std::mem::replace(&mut d.cut_on_stop, *cut_on_stop));
+                if let Err(e) = cfg.validate() {
+                    let d = cfg.destinations.iter_mut().find(|d| d.id == *id).unwrap();
+                    (d.adaptive, d.priority, d.codec, d.cut_on_stop) = old;
+                    return Err(e);
+                }
+                Ok(Action::SetDestinationOptions { id: id.clone(), adaptive: old.0, priority: old.1, codec: old.2, cut_on_stop: old.3 })
+            }
+            Action::SetOffDests { off } => {
+                let old = cfg.destinations.iter().filter(|d| d.off).map(|d| d.id.clone()).collect();
+                for d in &mut cfg.destinations {
+                    d.off = off.contains(&d.id);
+                }
+                Ok(Action::SetOffDests { off: old })
+            }
+            Action::SetDestGroups { groups } => {
+                let old = std::mem::replace(&mut cfg.dest_groups, groups.clone());
+                if let Err(e) = cfg.validate() {
+                    cfg.dest_groups = old;
+                    return Err(e);
+                }
+                Ok(Action::SetDestGroups { groups: old })
+            }
+            Action::SetDelayProfiles { profiles } => {
+                let old = std::mem::replace(&mut cfg.delay_profiles, profiles.clone());
+                if let Err(e) = cfg.validate() {
+                    cfg.delay_profiles = old;
+                    return Err(e);
+                }
+                Ok(Action::SetDelayProfiles { profiles: old })
+            }
+            Action::SetDestinationDelays { delays } => {
+                let before = cfg.destinations.clone();
+                let mut old = Vec::new();
+                for (id, secs) in delays {
+                    let d = cfg.destinations.iter_mut().find(|d| d.id == *id).ok_or(format!("no existe el destino «{id}»"));
+                    match d {
+                        Ok(d) => old.push((id.clone(), std::mem::replace(&mut d.delay_seconds, *secs))),
+                        Err(e) => {
+                            cfg.destinations = before;
+                            return Err(e);
+                        }
+                    }
+                }
+                if let Err(e) = cfg.validate() {
+                    cfg.destinations = before;
+                    return Err(e);
+                }
+                old.reverse(); // un id repetido vuelve a su primer valor
+                Ok(Action::SetDestinationDelays { delays: old })
+            }
+            Action::SetUploadLimit { kbps } => {
+                let old = std::mem::replace(&mut cfg.upload_kbps, *kbps);
+                if let Err(e) = cfg.validate() {
+                    cfg.upload_kbps = old;
+                    return Err(e);
+                }
+                Ok(Action::SetUploadLimit { kbps: old })
+            }
             Action::AddDestination { dest, at, muted_from } => {
                 let at = (*at).min(cfg.destinations.len());
                 cfg.destinations.insert(at, dest.clone());
@@ -268,11 +419,49 @@ impl Action {
                 Ok(Action::SetTransition { ms: std::mem::replace(&mut cfg.transition_ms, *ms) })
             }
             Action::SetTransitionKind { kind } => Ok(Action::SetTransitionKind { kind: std::mem::replace(&mut cfg.transition_kind, *kind) }),
+            Action::SetTransitionParams { file, cut_ms, softness } => {
+                let mut t = cfg.general_transition();
+                (t.file, t.cut_ms, t.softness) = (file.clone().unwrap_or(t.file), cut_ms.unwrap_or(t.cut_ms), softness.unwrap_or(t.softness));
+                t.validate()?;
+                let old = Action::SetTransitionParams { file: Some(cfg.transition_file.clone()), cut_ms: Some(cfg.transition_cut_ms), softness: Some(cfg.transition_softness) };
+                (cfg.transition_file, cfg.transition_cut_ms, cfg.transition_softness) = (t.file, t.cut_ms, t.softness);
+                Ok(old)
+            }
+            Action::SetCanvasTransition { id, transition } => {
+                if let Some(t) = transition {
+                    t.validate()?;
+                }
+                let c = cfg.canvases.iter_mut().find(|c| c.id == *id).ok_or(format!("no existe el lienzo «{id}»"))?;
+                Ok(Action::SetCanvasTransition { id: id.clone(), transition: std::mem::replace(&mut c.transition, transition.clone()) })
+            }
+            Action::SetAudioLead { ms } => {
+                if *ms > crate::config::MAX_AUDIO_LEAD_MS {
+                    return Err(format!("adelanto del audio de {ms} ms: el máximo es {}", crate::config::MAX_AUDIO_LEAD_MS));
+                }
+                Ok(Action::SetAudioLead { ms: std::mem::replace(&mut cfg.video.audio_lead_ms, *ms) })
+            }
+            Action::SetPerfProfile { profile } => Ok(Action::SetPerfProfile { profile: std::mem::replace(&mut cfg.video.profile, *profile) }),
             Action::SetFps { fps } => {
                 if !(1..=240).contains(fps) {
                     return Err(format!("FPS no válidos: {fps} (1–240)"));
                 }
                 Ok(Action::SetFps { fps: std::mem::replace(&mut cfg.video.fps, *fps) })
+            }
+            Action::SetFallbackScene { scene } => {
+                if let Some(sc) = scene {
+                    cfg.scene(sc)?;
+                }
+                Ok(Action::SetFallbackScene { scene: std::mem::replace(&mut cfg.fallback_scene, scene.clone()) })
+            }
+            Action::SetCanvasSize { id, width, height } => {
+                let c = cfg.canvases.iter_mut().find(|c| c.id == *id).ok_or(format!("no existe el lienzo «{id}»"))?;
+                let old = (std::mem::replace(&mut c.width, *width), std::mem::replace(&mut c.height, *height));
+                if let Err(e) = cfg.validate() {
+                    let c = cfg.canvases.iter_mut().find(|c| c.id == *id).unwrap();
+                    (c.width, c.height) = old;
+                    return Err(e);
+                }
+                Ok(Action::SetCanvasSize { id: id.clone(), width: old.0, height: old.1 })
             }
             Action::SetAutomations { automations } => {
                 let old = std::mem::replace(&mut cfg.automations, automations.clone());
@@ -288,6 +477,17 @@ impl Action {
                 }
                 Ok(Action::SetChat { chat: std::mem::replace(&mut cfg.chat, chat.clone()) })
             }
+            Action::SetCounter { name, value } => {
+                if !crate::config::valid_counter(name) {
+                    return Err(format!("nombre de contador no válido: «{name}» (letras, números, «_» o «-», hasta 40)"));
+                }
+                let old = match value {
+                    Some(v) => cfg.counters.insert(name.clone(), *v),
+                    None => cfg.counters.remove(name),
+                };
+                Ok(Action::SetCounter { name: name.clone(), value: old })
+            }
+            Action::SetChatHighlight { words } => Ok(Action::SetChatHighlight { words: std::mem::replace(&mut cfg.chat_highlight, words.clone()) }),
             Action::SetHotkeys { hotkeys } => {
                 let old = std::mem::replace(&mut cfg.hotkeys, hotkeys.clone());
                 if let Err(e) = cfg.validate() {
@@ -362,6 +562,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Filter;
 
     fn vol(source: &str, volume: f32) -> Action {
         Action::SetVolume { source: source.into(), volume }
@@ -384,6 +585,23 @@ mod tests {
         assert_eq!(cfg.audio[1].volume, 0.5);
         h.apply(&mut cfg, &vol("mic", 0.8)).unwrap();
         assert!(!h.redo(&mut cfg).unwrap(), "un cambio nuevo borra lo que había para rehacer");
+    }
+
+    #[test]
+    fn counters_undo_to_missing() {
+        let mut cfg = Config::sample();
+        let mut h = History::default();
+        let set = |v| Action::SetCounter { name: "muertes".into(), value: Some(v) };
+        h.apply(&mut cfg, &set(1)).unwrap();
+        h.apply(&mut cfg, &set(2)).unwrap();
+        assert_eq!(cfg.counters["muertes"], 2);
+        assert!(h.undo(&mut cfg).unwrap());
+        assert_eq!(cfg.counters["muertes"], 1);
+        assert!(h.undo(&mut cfg).unwrap());
+        assert!(cfg.counters.is_empty(), "deshacer el primero lo quita, no lo deja a 0");
+        assert!(h.redo(&mut cfg).unwrap());
+        assert_eq!(cfg.counters["muertes"], 1);
+        assert!(Action::SetCounter { name: "con espacio".into(), value: Some(1) }.apply(&mut cfg).is_err());
     }
 
     #[test]
@@ -412,12 +630,28 @@ mod tests {
         assert_eq!(cfg.audio[0].muted_on, ["vertical"]);
         assert!(h.apply(&mut cfg, &Action::SetRoute { source: "mic".into(), target: "tiktok".into(), heard: false }).is_err());
         assert!(h.apply(&mut cfg, &Action::SetDelay { source: "mic".into(), delay_ms: 5000 }).is_err());
-        let chain = vec![Filter::named("ruido").unwrap(), Filter::named("compresor").unwrap()];
+        let chain: Vec<FilterSlot> = vec![Filter::named("ruido").unwrap().into(), Filter::named("compresor").unwrap().into()];
         h.apply(&mut cfg, &Action::SetFilters { source: "mic".into(), filters: chain.clone() }).unwrap();
         assert_eq!(cfg.audio[1].filters, chain);
-        let bad = vec![Filter::Gain { db: 99.0 }];
+        let bad = vec![Filter::Gain { db: 99.0 }.into()];
         assert!(h.apply(&mut cfg, &Action::SetFilters { source: "mic".into(), filters: bad }).is_err());
-        assert!(cfg.audio[1].mono && cfg.audio[1].monitor && cfg.master_volume == 0.8);
+        let duck = |source: &str| vec![FilterSlot::from(Filter::Ducking { source: source.into(), threshold_db: -30.0, reduction_db: 12.0, attack_ms: 20.0, release_ms: 400.0 })];
+        assert!(h.apply(&mut cfg, &Action::SetFilters { source: "escritorio".into(), filters: duck("escritorio") }).is_err(), "no se activa consigo misma");
+        assert!(h.apply(&mut cfg, &Action::SetFilters { source: "escritorio".into(), filters: duck("nadie") }).is_err());
+        h.apply(&mut cfg, &Action::SetFilters { source: "escritorio".into(), filters: duck("mic") }).unwrap();
+        h.apply(&mut cfg, &Action::SetMixerHidden { source: "alertas".into(), hidden: true }).unwrap();
+        assert!(cfg.audio[2].hidden_in_mixer);
+        h.apply(&mut cfg, &Action::MoveSource { source: "mic".into(), to: 0 }).unwrap();
+        h.apply(&mut cfg, &Action::MoveSource { source: "multimedia".into(), to: 99 }).unwrap();
+        let order: Vec<&str> = cfg.audio.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(order, ["mic", "escritorio", "alertas", "multimedia"]);
+        h.apply(&mut cfg, &Action::SetSceneVolume { scene: "pausa".into(), source: "mic".into(), volume: Some(0.3) }).unwrap();
+        assert!(h.apply(&mut cfg, &Action::SetSceneVolume { scene: "pausa".into(), source: "mic".into(), volume: Some(3.0) }).is_err());
+        assert_eq!(cfg.volume_now(&cfg.audio[0]), 1.0, "en «jugando» manda el global");
+        h.apply(&mut cfg, &Action::SetScene { scene: "pausa".into() }).unwrap();
+        assert_eq!(cfg.volume_now(&cfg.audio[0]), 0.3);
+        cfg.validate().unwrap();
+        assert!(cfg.audio[0].mono && cfg.audio[0].monitor && cfg.master_volume == 0.8, "mic, ya arriba del todo");
         while h.undo(&mut cfg).unwrap() {}
         assert_eq!(cfg, Config::sample());
     }
@@ -456,7 +690,7 @@ mod tests {
     #[test]
     fn adds_and_removes_destinations_with_undo() {
         let mut cfg = Config::sample();
-        let d = Destination { id: "kick".into(), canvas: "horizontal".into(), url: "clave:kick".into(), enabled: true, replay_seconds: 0, delay_seconds: 0, kbps: None, height: None, fps: None };
+        let d = Destination { id: "kick".into(), canvas: "horizontal".into(), url: "clave:kick".into(), enabled: true, replay_seconds: 0, delay_seconds: 0, kbps: None, height: None, fps: None, split_minutes: 0, split_mb: 0, ..Default::default() };
         let undo_add = Action::AddDestination { dest: d.clone(), at: 99, muted_from: Vec::new() }.apply(&mut cfg).unwrap();
         assert_eq!(cfg.destinations.last(), Some(&d));
         assert!(Action::AddDestination { dest: d.clone(), at: 0, muted_from: Vec::new() }.apply(&mut cfg).is_err(), "repetido");
@@ -471,20 +705,87 @@ mod tests {
     }
 
     #[test]
+    fn splits_only_recordings() {
+        let mut cfg = Config::sample();
+        let d = |id: &str, url: &str| Destination { id: id.into(), canvas: "horizontal".into(), url: url.into(), enabled: false, replay_seconds: 0, delay_seconds: 0, kbps: None, height: None, fps: None, split_minutes: 0, split_mb: 0, ..Default::default() };
+        cfg.destinations = vec![d("rec", "grabaciones/directo.mkv"), d("kick", "clave:kick")];
+        let mut h = History::default();
+        h.apply(&mut cfg, &Action::SetDestinationSplit { id: "rec".into(), minutes: 30, mb: 2000 }).unwrap();
+        assert_eq!((cfg.destinations[0].split_minutes, cfg.destinations[0].split_mb), (30, 2000));
+        assert!(h.apply(&mut cfg, &Action::SetDestinationSplit { id: "kick".into(), minutes: 30, mb: 0 }).is_err(), "una emisión no se divide");
+        assert!(h.apply(&mut cfg, &Action::SetDestinationSplit { id: "rec".into(), minutes: 0, mb: 1 }).is_err(), "demasiado pequeño");
+        h.undo(&mut cfg).unwrap();
+        assert_eq!((cfg.destinations[0].split_minutes, cfg.destinations[0].split_mb), (0, 0));
+    }
+
+    #[test]
     fn reads_automation_triggers() {
         use crate::config::Trigger;
-        for t in ["abre osu!.exe", "cierra League of Legends.exe", "activa osu!.exe", "empieza-directo", "termina-directo", "cada 30"] {
+        for t in ["abre osu!.exe", "cierra League of Legends.exe", "activa osu!.exe", "empieza-directo", "termina-directo", "cada 30", "conecta", "cae twitch", "reconecta tiktok", "cpu-alta 90 10", "gpu-alta 95 30", "fps-bajo 50", "empieza-grabacion", "termina-grabacion", "replay-guardado"] {
             assert_eq!(Trigger::parse(t).unwrap().text(), t);
         }
         assert!(Trigger::parse("abre").is_err() && Trigger::parse("cada 0").is_err() && Trigger::parse("nunca").is_err());
+        assert!(Trigger::parse("cpu-alta 101 5").is_err() && Trigger::parse("gpu-alta 90").is_err() && Trigger::parse("fps-bajo 0").is_err());
         let mut cfg = Config::sample();
-        let a = |name: &str| crate::config::Automation { name: name.into(), enabled: true, when: Trigger::StreamStarts, actions: vec!["escena jugando".into()] };
+        let a = |name: &str| crate::config::Automation { name: name.into(), enabled: true, when: Trigger::StreamStarts, conditions: None, actions: vec!["escena jugando".into()] };
         let mut h = History::default();
         assert!(h.apply(&mut cfg, &Action::SetAutomations { automations: vec![a("x"), a("x")] }).is_err(), "nombres repetidos");
         assert!(cfg.automations.is_empty());
         h.apply(&mut cfg, &Action::SetAutomations { automations: vec![a("x")] }).unwrap();
         h.undo(&mut cfg).unwrap();
         assert!(cfg.automations.is_empty());
+    }
+
+    #[test]
+    fn parses_and_evaluates_conditions() {
+        use crate::config::Cond;
+        for t in ["en-directo", "no grabando", "abierto osu!.exe y delante osu!.exe", "en-directo o grabando", "(en-directo o grabando) y no escena pausa", "no (abierto a.exe y abierto b.exe)", "hora 22:00-02:00"] {
+            assert_eq!(Cond::parse(t).unwrap().text(), t, "{t}");
+        }
+        assert!(Cond::parse("hora 25:00-01:00").is_err() && Cond::parse("abierto").is_err() && Cond::parse("(en-directo").is_err() && Cond::parse("en-directo y").is_err());
+        // «y» va antes que «o»: a o b y c = a o (b y c)
+        let c = Cond::parse("en-directo o grabando y escena pausa").unwrap();
+        let atoms = |live: bool, rec: bool, scene: &'static str| move |a: &Cond| match a {
+            Cond::Live => live,
+            Cond::Recording => rec,
+            Cond::Scene { scene: s } => s == scene,
+            _ => false,
+        };
+        assert!(c.eval(&atoms(true, false, "x")));
+        assert!(!c.eval(&atoms(false, true, "x")));
+        assert!(c.eval(&atoms(false, true, "pausa")));
+        assert!(Cond::parse("no en-directo").unwrap().eval(&atoms(false, false, "")));
+        let night = Cond::parse("hora 22:00-02:00").unwrap();
+        assert!(night.time_matches(23 * 60) && night.time_matches(60) && !night.time_matches(12 * 60));
+        assert!(Cond::parse("hora 08:00-09:30").unwrap().time_matches(9 * 60 + 30));
+        // las configuraciones de antes (sin condiciones ni campos de vídeo nuevos) siguen cargando
+        let old: crate::config::Automation = serde_json::from_str(r#"{"name":"x","when":{"evento":"stream-starts"},"actions":["escena jugando"]}"#).unwrap();
+        assert!(old.conditions.is_none() && old.enabled);
+        let v: crate::config::Video = serde_json::from_str(r#"{"fps":60,"kbps":6000}"#).unwrap();
+        assert_eq!((v.audio_lead_ms, v.profile), (40, crate::config::PerfProfile::Equilibrado));
+    }
+
+    #[test]
+    fn exports_and_imports_automations() {
+        use crate::config::{Automation, Cond, Trigger};
+        let a = Automation { name: "caida".into(), enabled: true, when: Trigger::DestDown { dest: "twitch".into() }, conditions: Some(Cond::parse("en-directo y no escena pausa").unwrap()), actions: vec!["escena pausa".into()] };
+        let text = crate::config::automations_to_json(std::slice::from_ref(&a));
+        assert_eq!(crate::config::automations_from_json(&text).unwrap(), vec![a]);
+        assert!(crate::config::automations_from_json("{}").is_err());
+        assert!(crate::config::automations_from_json(r#"[{"name":"mal nombre","when":{"evento":"stream-starts"},"actions":["x"]}]"#).is_err());
+    }
+
+    #[test]
+    fn sets_audio_lead_and_profile() {
+        let mut cfg = Config::sample();
+        let mut h = History::default();
+        h.apply(&mut cfg, &Action::SetAudioLead { ms: 80 }).unwrap();
+        assert!(h.apply(&mut cfg, &Action::SetAudioLead { ms: 301 }).is_err());
+        h.apply(&mut cfg, &Action::SetPerfProfile { profile: crate::config::PerfProfile::Rendimiento }).unwrap();
+        assert_eq!((cfg.video.audio_lead_ms, cfg.video.profile.preview_fps()), (80, 10));
+        h.undo(&mut cfg).unwrap();
+        h.undo(&mut cfg).unwrap();
+        assert_eq!((cfg.video.audio_lead_ms, cfg.video.profile), (40, crate::config::PerfProfile::Equilibrado));
     }
 
     #[test]
@@ -498,6 +799,24 @@ mod tests {
         assert_eq!(cfg.transition_kind, TransitionKind::Fade);
         assert_eq!(TransitionKind::named("barrido"), Some(TransitionKind::Wipe));
         assert_eq!(TransitionKind::named("otra"), None);
+    }
+
+    #[test]
+    fn transition_params_and_canvas_transition_undo() {
+        use crate::config::{Transition, TransitionKind};
+        let mut cfg = Config::default();
+        let mut h = History::default();
+        h.apply(&mut cfg, &Action::SetTransitionParams { file: Some("s.webm".into()), cut_ms: Some(400), softness: None }).unwrap();
+        assert_eq!((cfg.transition_file.as_str(), cfg.transition_cut_ms, cfg.transition_softness), ("s.webm", 400, 0.0));
+        assert!(h.apply(&mut cfg, &Action::SetTransitionParams { file: None, cut_ms: None, softness: Some(2.0) }).is_err());
+        h.undo(&mut cfg).unwrap();
+        assert_eq!((cfg.transition_file.as_str(), cfg.transition_cut_ms), ("", 0));
+        let t = Transition { kind: TransitionKind::Luma, ms: 800, ..Default::default() };
+        h.apply(&mut cfg, &Action::SetCanvasTransition { id: "vertical".into(), transition: Some(t.clone()) }).unwrap();
+        assert_eq!(cfg.canvases[1].transition, Some(t));
+        h.undo(&mut cfg).unwrap();
+        assert_eq!(cfg.canvases[1].transition, None);
+        assert!(h.apply(&mut cfg, &Action::SetCanvasTransition { id: "otro".into(), transition: None }).is_err());
     }
 
     #[test]
@@ -555,6 +874,24 @@ mod tests {
     }
 
     #[test]
+    fn video_filters_and_fit_undo() {
+        let mut cfg = Config::sample();
+        let mut h = History::default();
+        let before = cfg.clone();
+        let (scene, canvas) = (String::from("jugando"), String::from("horizontal"));
+        let fx = crate::VideoFx { blur: 3.0, blend: crate::BlendMode::Add, off: vec!["desenfoque".into()], ..Default::default() };
+        h.apply(&mut cfg, &Action::SetLayerFx { scene: scene.clone(), canvas: canvas.clone(), layer: 0, fx: fx.clone() }).unwrap();
+        assert_eq!(cfg.scene(&scene).unwrap().layers[&canvas][0].fx, fx);
+        let bad = crate::VideoFx { blur: 99.0, ..Default::default() };
+        assert!(h.apply(&mut cfg, &Action::SetLayerFx { scene: scene.clone(), canvas: canvas.clone(), layer: 0, fx: bad }).is_err());
+        assert!(h.apply(&mut cfg, &Action::SetLayerFx { scene: scene.clone(), canvas: canvas.clone(), layer: 9, fx: fx.clone() }).is_err());
+        h.apply(&mut cfg, &Action::SetLayerFit { scene: scene.clone(), canvas: canvas.clone(), layer: 0, stretch: false, fill: true }).unwrap();
+        assert!(cfg.scene(&scene).unwrap().layers[&canvas][0].fill);
+        while h.undo(&mut cfg).unwrap() {}
+        assert_eq!(cfg, before);
+    }
+
+    #[test]
     fn invalid_actions_change_nothing() {
         let mut cfg = Config::sample();
         let mut h = History::default();
@@ -564,6 +901,22 @@ mod tests {
         assert!(h.apply(&mut cfg, &Action::SetMasterVolume { volume: -0.1 }).is_err());
         assert_eq!(cfg, Config::sample());
         assert!(!h.undo(&mut cfg).unwrap());
+    }
+
+    #[test]
+    fn resizes_a_canvas_and_undoes_it() {
+        let mut cfg = Config::sample();
+        let mut h = History::default();
+        let id = cfg.canvases[0].id.clone();
+        let before = (cfg.canvases[0].width, cfg.canvases[0].height);
+        h.apply(&mut cfg, &Action::SetCanvasSize { id: id.clone(), width: 1280, height: 720 }).unwrap();
+        assert_eq!((cfg.canvases[0].width, cfg.canvases[0].height), (1280, 720));
+        // impar o fuera de rango: no cambia nada
+        assert!(h.apply(&mut cfg, &Action::SetCanvasSize { id: id.clone(), width: 1281, height: 720 }).is_err());
+        assert!(h.apply(&mut cfg, &Action::SetCanvasSize { id: "no-existe".into(), width: 1280, height: 720 }).is_err());
+        assert_eq!((cfg.canvases[0].width, cfg.canvases[0].height), (1280, 720));
+        h.undo(&mut cfg).unwrap();
+        assert_eq!((cfg.canvases[0].width, cfg.canvases[0].height), before);
     }
 
     #[test]

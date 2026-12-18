@@ -1,0 +1,41 @@
+name: Probé un juego
+description: Añade una fila a la matriz de compatibilidad de juegos.
+labels: [compatibilidad]
+body:
+  - type: input
+    id: juego
+    attributes:
+      label: Juego
+    validations:
+      required: true
+  - type: dropdown
+    id: modo
+    attributes:
+      label: Modo de pantalla
+      options: [Ventana, Sin bordes, Pantalla completa exclusiva]
+    validations:
+      required: true
+  - type: input
+    id: antitrampas
+    attributes:
+      label: Antitrampas (si lo sabes)
+  - type: dropdown
+    id: ventana
+    attributes:
+      label: Captura de ventana
+      options: [Funciona, Imagen negra, Imagen congelada, No aparece en la lista]
+  - type: dropdown
+    id: pantalla
+    attributes:
+      label: Captura de pantalla
+      options: [Funciona, Imagen negra, Imagen congelada]
+  - type: input
+    id: equipo
+    attributes:
+      label: Equipo (GPU y CPU)
+    validations:
+      required: true
+  - type: textarea
+    id: notas
+    attributes:
+      label: Notas

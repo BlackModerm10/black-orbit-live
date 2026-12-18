@@ -3,7 +3,7 @@
 Cómo se captura cada juego con la app. La captura usa **Windows Graphics Capture**: no inyecta nada en el juego,
 así que no debería activar ningún antitrampas. A cambio, no ve los juegos en **pantalla completa exclusiva**.
 
-Para añadir un juego: pruébalo con `multistream <juego.exe> 30` (ventana) y `multistream monitor:<juego.exe> 30` (monitor),
+Para añadir un juego: pruébalo con `blackorbit <juego.exe> 30` (ventana) y `blackorbit monitor:<juego.exe> 30` (monitor),
 mira el `capture-probe.bmp` o el vídeo resultante y añade una fila. `diag` da el hardware para la columna «Equipo».
 
 | Juego | Modo de pantalla | Antitrampas | Captura de ventana | Captura de monitor | Notas | Equipo | Fecha |

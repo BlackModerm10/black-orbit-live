@@ -1,0 +1,38 @@
+name: Algo falla
+description: La app se cierra, no captura, no emite, se oye o se ve mal…
+labels: [fallo]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gracias por avisar. **No pegues tu `blackorbit.json` ni claves de emisión.**
+        Lo más útil es el paquete de diagnóstico: abre una terminal en la carpeta de la app y ejecuta `blackorbit diag`
+        (o Ajustes › General › Diagnóstico). Ya oculta las claves, pero revísalo antes de adjuntarlo.
+  - type: textarea
+    id: que
+    attributes:
+      label: Qué pasó
+      description: Qué hacías, qué esperabas y qué pasó en su lugar.
+    validations:
+      required: true
+  - type: textarea
+    id: pasos
+    attributes:
+      label: Cómo repetirlo
+      placeholder: "1. Abro la app\n2. Añado una captura de ventana de…\n3. …"
+  - type: input
+    id: equipo
+    attributes:
+      label: Equipo
+      placeholder: "GPU, CPU, Windows (lo da `blackorbit diag`)"
+    validations:
+      required: true
+  - type: input
+    id: juego
+    attributes:
+      label: Juego o programa capturado (si aplica)
+  - type: textarea
+    id: diag
+    attributes:
+      label: Diagnóstico
+      description: Adjunta el archivo `diagnostico-*.txt` o pega su contenido.
