@@ -12,6 +12,17 @@
 - Mezclador: elegir el micrófono en la propia fila, añadir micros o apps con «+» y quitar fuentes, todo en marcha, sin reiniciar y con Deshacer (comandos `micros`, `micro`, `audio-nueva`, `audio-quitar`).
 - Arreglado: tras mover una fuente de audio, los medidores podían verse en la fila equivocada.
 - Grupos de destinos en un botón: la columna ya no se ensancha ni corta los botones «Conectar».
+- Arreglado: la webcam salía boca abajo. Si la habías girado 180° para compensarlo, ese giro se quita solo al abrir la nueva versión (queda con espejo, como la veías).
+- La webcam gasta menos (procesado de vídeo avanzado de Windows): medido 13–15 % de un núcleo en vez de 21 %, y da sus 30 FPS en vez de ~24.
+- Un lienzo vacío tiene su botón «+ Añadir fuente»; Esc cierra Ajustes, Añadir, Propiedades y demás ventanas.
+- La cámara colocada en su esquina la llena recortando (una 4:3 ya no deja franjas ni un margen distinto).
+- Las páginas locales se ven por su archivo en Fuentes («Navegador · alertas.html»); las de internet, por el servidor.
+- Ajustes › General empieza por lo de cada día (transición, grabación); diagnóstico y actualizaciones, al final.
+- «Grupos…» de destinos solo aparece con dos destinos o más; con ninguno, «Iniciar transmisión» dice qué hacer.
+- El «+» del mezclador marca los micros que ya tienes.
+- El aviso «el juego va a tirones» ya no salta con capturas que no son el juego (el escritorio, un navegador).
+- El asistente, sin destinos, deja conectar Twitch, YouTube, Kick o TikTok desde el último paso; el enlace a speedtest.net se puede pulsar.
+- La ventana de un destino sin clave pone la clave arriba (con enlace a la página de Twitch o YouTube donde se copia) y se desplaza si no cabe.
 
 ### Emisión y multistream
 - Bitrate adaptativo por emisión: baja en escalones si la red no da abasto y vuelve a subir solo (MUL-13).

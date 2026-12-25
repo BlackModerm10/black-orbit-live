@@ -11,6 +11,10 @@ pub const CONFIG_VERSION: u32 = 2;
 #[serde(default)]
 pub struct Config {
     pub version: u32,
+    /// La cámara ya se lee del derecho: hasta diciembre de 2026 salía boca abajo y se compensaba girando su capa
+    /// unos 180°, giro que se quita una vez al cargar. Sin el dato (archivo viejo) es `false`.
+    #[serde(default)]
+    pub webcam_upright: bool,
     pub video: Video,
     pub audio: Vec<AudioSource>,
     /// Volumen de la mezcla final (MIX-07), 1.0 = 100 %.
@@ -1563,6 +1567,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            webcam_upright: true,
             video: Video::default(),
             audio: vec![
                 AudioSource::new("escritorio", SourceKind::DesktopOutput),
@@ -1667,6 +1672,18 @@ pub const MAX_VOLUME: f32 = 2.0;
 pub const MAX_DELAY_MS: u32 = 2000;
 
 impl Config {
+    /// Quita el giro de ~180° con que se compensaba la cámara boca abajo. Girar 180° es voltear en vertical y en
+    /// horizontal, así que se pone el espejo al revés: se ve igual que antes, sin la inclinación de girarla a mano.
+    fn unflip_webcams(&mut self) {
+        for l in self.scenes.iter_mut().flat_map(|s| s.layers.values_mut().flatten()) {
+            if matches!(l.source, Visual::Webcam { .. }) && (l.rotation.abs() - 180.0).abs() <= 10.0 {
+                l.rotation = 0.0;
+                l.flip = !l.flip;
+            }
+        }
+        self.webcam_upright = true;
+    }
+
     /// Lee `path`; si no existe devuelve la configuración por defecto.
     /// El archivo lo puede editar el usuario a mano: se valida todo.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -1685,6 +1702,9 @@ impl Config {
         }
         let mut cfg: Self = serde_json::from_value(raw).map_err(|e| format!("{}: {e}", path.display()))?;
         cfg.version = CONFIG_VERSION;
+        if !cfg.webcam_upright {
+            cfg.unflip_webcams();
+        }
         // configuraciones anteriores a las capas web: sin esta fuente las alertas no se oirían en el directo
         if !cfg.audio.iter().any(|a| a.kind == SourceKind::Web) && !cfg.audio.iter().any(|a| a.id == "alertas") {
             cfg.audio.push(AudioSource::new("alertas", SourceKind::Web));
@@ -2087,6 +2107,29 @@ mod tests {
         assert_eq!((l.rect.unwrap().h, l.opacity), (300, 0.8));
         fs::write(&p, r##"{"version": 1, "canvases": [{"id": "v", "width": 1081, "height": 1920, "background": "#101010", "layers": []}]}"##).unwrap();
         assert!(Config::load(&p).unwrap_err().contains("tamaño no válido"));
+        fs::remove_file(&p).unwrap();
+    }
+
+    /// Una cámara girada ~180° (la compensación de cuando salía boca abajo) se endereza una sola vez.
+    #[test]
+    fn unflips_old_webcam_rotation_once() {
+        let p = tmp("camara");
+        let mut c = Config::default();
+        let cam = |rotation: f32| Layer { source: Visual::Webcam { device: None, mode: None }, rotation, ..Layer::game() };
+        c.scenes[0].layers.insert("horizontal".into(), vec![cam(-179.7), cam(45.0), Layer { rotation: 180.0, ..Layer::game() }]);
+        c.webcam_upright = false;
+        c.save(&p).unwrap();
+        let c = Config::load(&p).unwrap();
+        let l = &c.scenes[0].layers["horizontal"];
+        assert_eq!((l[0].rotation, l[0].flip), (0.0, true));
+        assert_eq!((l[1].rotation, l[1].flip), (45.0, false), "otro giro es del usuario");
+        assert_eq!(l[2].rotation, 180.0, "solo las cámaras");
+        assert!(c.webcam_upright);
+        // ya migrada: girarla otra vez es cosa del usuario
+        let mut c = c;
+        c.scenes[0].layers.get_mut("horizontal").unwrap()[0].rotation = 180.0;
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().scenes[0].layers["horizontal"][0].rotation, 180.0);
         fs::remove_file(&p).unwrap();
     }
 

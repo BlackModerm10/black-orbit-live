@@ -158,7 +158,9 @@ impl Viewer<'_> {
         }
         if let Some(id) = e.dest_win.clone() {
             let mut open = true;
-            tool_window(ctx, "destino", &format!("Destino: {id}"), [460.0, 440.0], &mut open, |ui| e.dest_ui(ui, &id, s, cmds));
+            tool_window(ctx, "destino", &format!("Destino: {id}"), [480.0, 560.0], &mut open, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| e.dest_ui(ui, &id, s, cmds));
+            });
             if !open {
                 e.dest_win = None;
                 e.key_form = None;
@@ -200,6 +202,8 @@ impl Edit {
         let Some(w) = self.wizard.as_mut() else { return };
         const STEPS: [&str; 3] = ["Tu equipo", "¿Qué vas a emitir?", "Recomendación"];
         let mut close = false;
+        // una plataforma pulsada en «No hay emisiones»: se cierra el asistente y se abre su destino
+        let mut connect: Option<&str> = None;
         egui::Panel::bottom("asistente-botones").frame(egui::Frame::new().inner_margin(egui::Margin { top: 10, ..Default::default() })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.add_enabled(w.step > 0, egui::Button::new("Atrás")).clicked() {
@@ -302,7 +306,12 @@ impl Edit {
                     ui.add(egui::DragValue::new(&mut w.upload_mbps).range(0.0..=1000.0).speed(0.5).suffix(" Mbps"));
                     ui.label(RichText::new(if w.upload_mbps == 0.0 { "no lo sé" } else { "" }).color(nebula::muted()));
                 });
-                ui.label(RichText::new("Mídela en speedtest.net (el número de «Subida»). Con ella el asistente comprueba que te llega para todas las emisiones.").small().color(nebula::muted()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(RichText::new("Mídela en ").small().color(nebula::muted()));
+                    ui.hyperlink_to(RichText::new("speedtest.net").small(), "https://www.speedtest.net");
+                    ui.label(RichText::new(" (el número de «Subida»). Con ella el asistente comprueba que te llega para todas las emisiones.").small().color(nebula::muted()));
+                });
                 // AUT-06: con la clave de Twitch se mide de verdad, con su prueba de ancho de banda (no sale en directo)
                 if let Some((id, _)) = s.config_dests.iter().find(|(id, _)| id.starts_with("twitch") && !s.keyless.contains(id)) {
                     ui.horizontal(|ui| {
@@ -337,7 +346,14 @@ impl Edit {
                     });
                 }
                 if p.profiles.is_empty() {
-                    ui.label(RichText::new("No hay emisiones: añade un destino y vuelve a abrir el asistente.").small().color(nebula::muted()));
+                    ui.label(RichText::new("Aún no hay dónde emitir. Conecta una plataforma (luego vuelve a abrir el asistente para ajustar su calidad):").small().color(nebula::muted()));
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, slug) in PLATFORMS.iter().take(4) {
+                            if ui.button(*name).clicked() {
+                                connect = Some(slug);
+                            }
+                        }
+                    });
                 }
                 ui.add_space(6.0);
                 let upload = if w.upload_mbps > 0.0 { format!(" de tus {:.1} Mbps de subida", w.upload_mbps) } else { String::new() };
@@ -353,6 +369,13 @@ impl Edit {
                 ui.label(RichText::new("Todo se puede cambiar después en Ajustes › Vídeo y en cada destino. Los FPS se aplican con «Aplicar ahora» en Ajustes › Vídeo.").small().color(nebula::muted()));
             }
         });
+        if let Some(slug) = connect {
+            // TikTok e Instagram emiten en vertical, como desde Destinos
+            let lane = if matches!(slug, "tiktok" | "instagram") { s.previews.len().min(2).saturating_sub(1) } else { 0 };
+            self.wizard = None;
+            self.dest_win = Some(new_dest(s, slug, lane, cmds));
+            return;
+        }
         if close {
             if w.use_fps && p.fps != s.fps.0 {
                 cmds.push(format!("fps {}", p.fps));
@@ -828,21 +851,7 @@ impl Edit {
             });
             ui.label(RichText::new("Nuevo: se está preparando. Si no aparece enseguida, mira el log (p. ej. la GPU sin codificadores libres).").small().color(nebula::accent_text()));
             ui.add_space(10.0);
-            heading(ui, "Clave de emisión");
-            if self.key_form.as_ref().is_none_or(|f| f.0 != id) {
-                self.key_form = Some((id.to_string(), ingest(id).unwrap_or_default().to_string(), String::new()));
-            }
-            self.key_ui(ui, cmds);
-            if !self.key_msg.is_empty() {
-                ui.label(RichText::new(&self.key_msg).small());
-            }
-            ui.add_space(8.0);
-            if ui.button("Probar conexión").clicked() {
-                cmds.push(format!("probar {id}"));
-            }
-            if let Some((_, msg)) = s.tests.iter().find(|(d, _)| d == id) {
-                ui.label(RichText::new(msg).small().color(if msg.starts_with('✓') { nebula::GREEN } else { nebula::PINK }));
-            }
+            self.key_section(ui, id, s, cmds);
             ui.add_space(12.0);
             if ui.button("Quitar este destino").clicked() {
                 cmds.push(format!("destino-quitar {id}"));
@@ -856,6 +865,12 @@ impl Edit {
         });
         ui.label(RichText::new(line.replace('→', "»")).small().color(nebula::muted()));
         ui.add_space(10.0);
+        // sin clave, lo primero es ponerla: arriba, antes de los ajustes avanzados
+        let missing_key = s.keyless.iter().any(|k| k == id);
+        if missing_key {
+            self.key_section(ui, id, s, cmds);
+            ui.add_space(12.0);
+        }
         egui::Grid::new("destino").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
             ui.label(RichText::new("Delay").color(nebula::muted()));
             let label = if *delay == 0 { "Sin delay".to_string() } else { format!("{delay} s") };
@@ -929,8 +944,33 @@ impl Edit {
             ui.label(RichText::new(format!("Imagen: {}", list(video))).small()).on_hover_text("Fuentes visibles de su lienzo, de abajo arriba");
             ui.label(RichText::new(format!("Audio: {}", list(audio))).small()).on_hover_text("Fuentes sin silenciar que se oyen en este destino (rutas del mezclador)");
         }
+        if !missing_key {
+            ui.add_space(12.0);
+            self.key_section(ui, id, s, cmds);
+        }
         ui.add_space(12.0);
+        if s.config_dests.iter().any(|d| d.0 == id) {
+            if ui.button("Quitar este destino").on_hover_text("Se quita ya (si emite, se para); Deshacer lo recupera").clicked() {
+                cmds.push(format!("destino-quitar {id}"));
+                (self.dest_win, self.key_form) = (None, None);
+            }
+        } else {
+            ui.label(RichText::new("Quitado (Deshacer lo recupera).").small().color(nebula::PINK));
+        }
+    }
+
+    /// Clave de emisión de un destino, con «Probar conexión» y su resultado.
+    fn key_section(&mut self, ui: &mut egui::Ui, id: &str, s: &Shared, cmds: &mut Vec<String>) {
         heading(ui, "Clave de emisión");
+        // dónde la da cada plataforma (las demás cambian la página a menudo: se deja sin enlace)
+        let page = match platform_of(id) {
+            Some("twitch") => Some(("Copia tu clave en el panel de Twitch", "https://dashboard.twitch.tv/settings/stream")),
+            Some("youtube") => Some(("Copia tu clave en YouTube Studio (Emitir en directo)", "https://www.youtube.com/live_dashboard")),
+            _ => None,
+        };
+        if let Some((text, url)) = page {
+            ui.hyperlink_to(RichText::new(format!("{text} ↗")).small(), url);
+        }
         if self.key_form.as_ref().is_none_or(|f| f.0 != id) {
             self.key_form = Some((id.to_string(), ingest(id).unwrap_or_default().to_string(), String::new()));
         }
@@ -944,15 +984,6 @@ impl Edit {
         }
         if let Some((_, msg)) = s.tests.iter().find(|(d, _)| d == id) {
             ui.label(RichText::new(msg).small().color(if msg.starts_with('✓') { nebula::GREEN } else { nebula::PINK }));
-        }
-        ui.add_space(12.0);
-        if s.config_dests.iter().any(|d| d.0 == id) {
-            if ui.button("Quitar este destino").on_hover_text("Se quita ya (si emite, se para); Deshacer lo recupera").clicked() {
-                cmds.push(format!("destino-quitar {id}"));
-                (self.dest_win, self.key_form) = (None, None);
-            }
-        } else {
-            ui.label(RichText::new("Quitado (Deshacer lo recupera).").small().color(nebula::PINK));
         }
     }
 
@@ -1047,102 +1078,7 @@ impl Edit {
     }
 
     pub(super) fn general_ui(&mut self, ui: &mut egui::Ui, s: &Shared, cmds: &mut Vec<String>) {
-        heading(ui, "Diagnóstico");
-        ui.horizontal(|ui| {
-            if ui.button("Crear paquete de diagnóstico").on_hover_text("Equipo, codificadores, configuración y logs, sin claves: para pedir ayuda (NEW-01)").clicked() {
-                // en otro hilo: lista codificadores y lee el log, y la ventana no debe congelarse
-                std::thread::spawn(|| match crate::diag::write_report(crate::CONFIG_FILE) {
-                    Ok(path) => {
-                        log::info!("Diagnóstico guardado en {} (sin claves; revísalo antes de enviarlo)", path.display());
-                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
-                    }
-                    Err(e) => log::warn!("no se pudo crear el diagnóstico: {e}"),
-                });
-            }
-            if ui.button("Abrir carpeta de logs").clicked() {
-                let _ = std::process::Command::new("explorer").arg(std::env::current_dir().unwrap_or_default().join("logs")).spawn();
-            }
-        });
-        ui.add_space(14.0);
-        heading(ui, "Actualizaciones");
-        if let Some(tag) = crate::update::NEWER.lock().unwrap().clone() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Hay una versión nueva: {tag}")).color(nebula::YELLOW));
-                if ui.button("Descargar").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(crate::update::RELEASES_URL).spawn();
-                }
-            });
-        }
-        let mut check = !self.no_updates;
-        if ui.checkbox(&mut check, "Buscar versiones nuevas al abrir").on_hover_text("Pregunta a GitHub por la última versión publicada; no se envía nada tuyo. La app no tiene telemetría (SEG-09).").changed() {
-            self.no_updates = !check;
-        }
-        ui.add_space(14.0);
-        heading(ui, "Asistente de configuración");
-        if ui.button("Abrir el asistente").on_hover_text("Mira tu equipo y tu conexión y recomienda FPS y calidad de cada emisión").clicked() {
-            self.open_wizard();
-        }
-        ui.add_space(14.0);
-        heading(ui, "Colección de escenas");
-        if let Some(current) = s.collections.first() {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("coleccion").selected_text(current.as_str()).width(160.0).show_ui(ui, |ui| {
-                    for c in &s.collections[1..] {
-                        if ui.selectable_label(false, c).clicked() {
-                            cmds.push(format!("coleccion {c}"));
-                        }
-                    }
-                });
-                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("nombre").desired_width(140.0));
-                let name = self.name.trim().replace(char::is_whitespace, "-");
-                if ui.add_enabled(!name.is_empty(), egui::Button::new("Nueva (copia)")).clicked() {
-                    cmds.push(format!("coleccion-nueva {name}"));
-                    self.name.clear();
-                }
-                if ui.add_enabled(!name.is_empty(), egui::Button::new("Renombrar")).clicked() {
-                    cmds.push(format!("coleccion-renombrar {name}"));
-                    self.name.clear();
-                }
-            });
-            for c in &s.collections[1..] {
-                if ui.small_button(format!("Borrar «{c}»")).clicked() {
-                    cmds.push(format!("coleccion-borrar {c}"));
-                }
-            }
-            ui.label(RichText::new("Cada colección guarda sus escenas y fuentes.").small().color(nebula::muted()));
-            ui.horizontal(|ui| {
-                if ui.button("Importar de OBS…").on_hover_text("Una colección de escenas de OBS (%APPDATA%\\obs-studio\\basic\\scenes); entra como colección nueva").clicked()
-                    && let Some(p) = pick_file("Colecciones de OBS\0*.json\0\0")
-                {
-                    cmds.push(format!("importar-obs {p}"));
-                }
-                if ui.button("Exportar colección…").on_hover_text("Un .bolcol y una carpeta con sus imágenes y vídeos, para compartir: sin destinos, claves ni tokens de las páginas").clicked()
-                    && let Some(p) = save_file("Colecciones de Black Orbit\0*.bolcol\0\0", "", "bolcol")
-                {
-                    cmds.push(format!("coleccion-exportar {p}"));
-                }
-                if ui.button("Importar colección…").clicked()
-                    && let Some(p) = pick_file("Colecciones de Black Orbit\0*.bolcol\0\0")
-                {
-                    cmds.push(format!("coleccion-importar {p}"));
-                }
-            });
-        }
-        ui.add_space(14.0);
-        heading(ui, "Escena de respaldo");
-        let shown = s.fallback_scene.as_deref().map_or("Ninguna".to_string(), capitalize);
-        egui::ComboBox::from_id_salt("respaldo").selected_text(shown).width(200.0).show_ui(ui, |ui| {
-            if ui.selectable_label(s.fallback_scene.is_none(), "Ninguna").clicked() && s.fallback_scene.is_some() {
-                cmds.push("respaldo quitar".into());
-            }
-            for sc in &s.scenes {
-                if ui.selectable_label(s.fallback_scene.as_ref() == Some(sc), capitalize(sc)).clicked() {
-                    cmds.push(format!("respaldo {sc}"));
-                }
-            }
-        });
-        ui.label(RichText::new("En directo, si el juego o la ventana capturada desaparece 3 s, se pasa a esta escena (p. ej. «Vuelvo enseguida») y se vuelve sola cuando regresa.").small().color(nebula::muted()));
-        ui.add_space(14.0);
+        // lo de cada día arriba; lo de ayuda y mantenimiento, al final
         heading(ui, "Transición entre escenas");
         transition_combo(ui, s, 200.0, cmds);
         self.transition_params(ui, s, cmds);
@@ -1198,6 +1134,102 @@ impl Edit {
             }
         });
         ui.label(RichText::new("Pausar, reanudar y «marcador <texto>» también van con atajo (Ajustes › Atajos).").small().color(nebula::muted()));
+        ui.add_space(14.0);
+        heading(ui, "Escena de respaldo");
+        let shown = s.fallback_scene.as_deref().map_or("Ninguna".to_string(), capitalize);
+        egui::ComboBox::from_id_salt("respaldo").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+            if ui.selectable_label(s.fallback_scene.is_none(), "Ninguna").clicked() && s.fallback_scene.is_some() {
+                cmds.push("respaldo quitar".into());
+            }
+            for sc in &s.scenes {
+                if ui.selectable_label(s.fallback_scene.as_ref() == Some(sc), capitalize(sc)).clicked() {
+                    cmds.push(format!("respaldo {sc}"));
+                }
+            }
+        });
+        ui.label(RichText::new("En directo, si el juego o la ventana capturada desaparece 3 s, se pasa a esta escena (p. ej. «Vuelvo enseguida») y se vuelve sola cuando regresa.").small().color(nebula::muted()));
+        ui.add_space(14.0);
+        heading(ui, "Colección de escenas");
+        if let Some(current) = s.collections.first() {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("coleccion").selected_text(current.as_str()).width(160.0).show_ui(ui, |ui| {
+                    for c in &s.collections[1..] {
+                        if ui.selectable_label(false, c).clicked() {
+                            cmds.push(format!("coleccion {c}"));
+                        }
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("nombre").desired_width(140.0));
+                let name = self.name.trim().replace(char::is_whitespace, "-");
+                if ui.add_enabled(!name.is_empty(), egui::Button::new("Nueva (copia)")).clicked() {
+                    cmds.push(format!("coleccion-nueva {name}"));
+                    self.name.clear();
+                }
+                if ui.add_enabled(!name.is_empty(), egui::Button::new("Renombrar")).clicked() {
+                    cmds.push(format!("coleccion-renombrar {name}"));
+                    self.name.clear();
+                }
+            });
+            for c in &s.collections[1..] {
+                if ui.small_button(format!("Borrar «{c}»")).clicked() {
+                    cmds.push(format!("coleccion-borrar {c}"));
+                }
+            }
+            ui.label(RichText::new("Cada colección guarda sus escenas y fuentes.").small().color(nebula::muted()));
+            ui.horizontal(|ui| {
+                if ui.button("Importar de OBS…").on_hover_text("Una colección de escenas de OBS (%APPDATA%\\obs-studio\\basic\\scenes); entra como colección nueva").clicked()
+                    && let Some(p) = pick_file("Colecciones de OBS\0*.json\0\0")
+                {
+                    cmds.push(format!("importar-obs {p}"));
+                }
+                if ui.button("Exportar colección…").on_hover_text("Un .bolcol y una carpeta con sus imágenes y vídeos, para compartir: sin destinos, claves ni tokens de las páginas").clicked()
+                    && let Some(p) = save_file("Colecciones de Black Orbit\0*.bolcol\0\0", "", "bolcol")
+                {
+                    cmds.push(format!("coleccion-exportar {p}"));
+                }
+                if ui.button("Importar colección…").clicked()
+                    && let Some(p) = pick_file("Colecciones de Black Orbit\0*.bolcol\0\0")
+                {
+                    cmds.push(format!("coleccion-importar {p}"));
+                }
+            });
+        }
+        ui.add_space(14.0);
+        heading(ui, "Asistente de configuración");
+        if ui.button("Abrir el asistente").on_hover_text("Mira tu equipo y tu conexión y recomienda FPS y calidad de cada emisión").clicked() {
+            self.open_wizard();
+        }
+        ui.add_space(14.0);
+        heading(ui, "Actualizaciones");
+        if let Some(tag) = crate::update::NEWER.lock().unwrap().clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Hay una versión nueva: {tag}")).color(nebula::YELLOW));
+                if ui.button("Descargar").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(crate::update::RELEASES_URL).spawn();
+                }
+            });
+        }
+        let mut check = !self.no_updates;
+        if ui.checkbox(&mut check, "Buscar versiones nuevas al abrir").on_hover_text("Pregunta a GitHub por la última versión publicada; no se envía nada tuyo. La app no tiene telemetría (SEG-09).").changed() {
+            self.no_updates = !check;
+        }
+        ui.add_space(14.0);
+        heading(ui, "Diagnóstico");
+        ui.horizontal(|ui| {
+            if ui.button("Crear paquete de diagnóstico").on_hover_text("Equipo, codificadores, configuración y logs, sin claves: para pedir ayuda (NEW-01)").clicked() {
+                // en otro hilo: lista codificadores y lee el log, y la ventana no debe congelarse
+                std::thread::spawn(|| match crate::diag::write_report(crate::CONFIG_FILE) {
+                    Ok(path) => {
+                        log::info!("Diagnóstico guardado en {} (sin claves; revísalo antes de enviarlo)", path.display());
+                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                    }
+                    Err(e) => log::warn!("no se pudo crear el diagnóstico: {e}"),
+                });
+            }
+            if ui.button("Abrir carpeta de logs").clicked() {
+                let _ = std::process::Command::new("explorer").arg(std::env::current_dir().unwrap_or_default().join("logs")).spawn();
+            }
+        });
     }
 
     pub(super) fn video_ui(&mut self, ui: &mut egui::Ui, s: &Shared, cmds: &mut Vec<String>) {

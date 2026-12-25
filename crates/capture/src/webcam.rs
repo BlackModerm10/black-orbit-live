@@ -1,6 +1,8 @@
 //! Webcam con Media Foundation (FUE-05): el lector de Windows decodifica (MJPG/YUY2/NV12) y convierte a BGRA.
-//! shortcut: la conversión a BGRA y la subida a la GPU van por CPU (~3–5 % de un núcleo a 720p30);
-//! el camino todo-GPU (lector con D3D y NV12) queda para cuando se mida en PC débiles.
+//! Con el procesado de vídeo avanzado: medido con una cámara MJPG a 1280×960 y 30 FPS, 13–15 % de un núcleo y los
+//! 30 FPS, frente a 21 % y ~24 FPS con el sencillo.
+//! shortcut: la conversión a BGRA y la subida a la GPU siguen en la CPU; el camino todo-GPU (lector con D3D y NV12)
+//! queda para cuando se mida en PC débiles.
 
 use std::{
     sync::{
@@ -80,7 +82,11 @@ impl Webcam {
         let s = stop.clone();
         let thread = thread::spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            match open(filter.as_deref(), mode) {
+            // si una cámara no se deja abrir con el procesado avanzado, con el sencillo
+            match open(filter.as_deref(), mode, true).or_else(|e| {
+                log::info!("webcam: sin procesado avanzado ({}); con el sencillo", e.message());
+                open(filter.as_deref(), mode, false)
+            }) {
                 Ok((reader, source, info)) => {
                     let _ = tx.send(Ok(info));
                     read_loop(&reader, &s, on_frame);
@@ -118,7 +124,7 @@ fn pick_mode(modes: &[(u32, u32, f32)], want: Option<[u32; 3]>) -> Option<usize>
     (0..modes.len()).filter(|&i| modes[i].0 <= 1920).max_by_key(|&i| (modes[i].2 >= 25.0, -(modes[i].0 as i64 - 1280).abs(), modes[i].2 as i64))
 }
 
-fn open(filter: Option<&str>, mode: Option<[u32; 3]>) -> Result<Opened> {
+fn open(filter: Option<&str>, mode: Option<[u32; 3]>, advanced: bool) -> Result<Opened> {
     let all = devices()?;
     let cameras = all.iter().map(|(_, n)| n.clone()).collect();
     let (activate, name) = all
@@ -130,7 +136,12 @@ fn open(filter: Option<&str>, mode: Option<[u32; 3]>) -> Result<Opened> {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.unwrap();
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?; // decodifica y convierte a BGRA
+        // decodifica y convierte a BGRA; el avanzado gasta menos y no pierde fotogramas (ver arriba)
+        if advanced {
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        } else {
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        }
         let reader = MFCreateSourceReaderFromMediaSource(&source, &attrs)?;
 
         let mut native = Vec::new();
@@ -178,22 +189,21 @@ fn read_loop(reader: &IMFSourceReader, stop: &AtomicBool, mut on_frame: impl FnM
             return;
         }
         let Some(sample) = sample else { continue };
-        let Ok(size) = (unsafe { reader.GetCurrentMediaType(STREAM).and_then(|t| t.GetUINT64(&MF_MT_FRAME_SIZE)) }) else { continue };
+        let Ok(ty) = (unsafe { reader.GetCurrentMediaType(STREAM) }) else { continue };
+        let Ok(size) = (unsafe { ty.GetUINT64(&MF_MT_FRAME_SIZE) }) else { continue };
         let (w, h) = unpack(size);
-        if copy_sample(&sample, w, h, &mut px).is_ok() {
+        // un búfer plano viene de arriba abajo si el paso es positivo: el sencillo lo da así (5120 a 1280 de ancho)
+        // y suponerlo al revés dejaba la cámara boca abajo
+        let bottom_up = unsafe { ty.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok().is_none_or(|s| (s as i32) < 0);
+        if copy_rows(&sample, w, h, &mut px, bottom_up).is_ok() {
             on_frame(w, h, &px);
         }
     }
 }
 
-/// Copia el fotograma a `px` de arriba abajo. RGB32 en Media Foundation suele venir de abajo arriba
-/// (paso negativo): `Lock2D` da la primera fila visible y el paso con su signo.
-pub(crate) fn copy_sample(sample: &IMFSample, w: u32, h: u32, px: &mut Vec<u8>) -> Result<()> {
-    copy_rows(sample, w, h, px, true)
-}
-
-/// Como `copy_sample`; `bottom_up` dice cómo viene un búfer plano (sin IMF2DBuffer): RGB32 suele venir de abajo
-/// arriba, pero el procesador de vídeo de un archivo lo da de arriba abajo (paso positivo en MF_MT_DEFAULT_STRIDE).
+/// Copia el fotograma a `px` de arriba abajo. Con IMF2DBuffer, `Lock2D` da la primera fila visible y el paso con su
+/// signo; un búfer plano viene de abajo arriba si `bottom_up` (MF_MT_DEFAULT_STRIDE negativo o sin dato, lo que dice
+/// Media Foundation por defecto para RGB32).
 pub(crate) fn copy_rows(sample: &IMFSample, w: u32, h: u32, px: &mut Vec<u8>, bottom_up: bool) -> Result<()> {
     let row = w as usize * 4;
     px.resize(row * h as usize, 0);
@@ -208,7 +218,7 @@ pub(crate) fn copy_rows(sample: &IMFSample, w: u32, h: u32, px: &mut Vec<u8>, bo
             }
             b2.Unlock2D()?;
         } else {
-            // sin IMF2DBuffer: búfer plano de abajo arriba (lo normal en RGB32)
+            // sin IMF2DBuffer: búfer plano, en el sentido que diga `bottom_up`
             let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
             buf.Lock(&mut p, None, Some(&mut len))?;
             if len as usize >= row * h as usize {

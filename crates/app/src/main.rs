@@ -1457,11 +1457,15 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                 let got = stored - before;
                 c.minute_low = Some(c.minute_low.map_or(got, |l| l.min(got)));
             }
-            // GAM-10: los instantes de llegada de la captura con más fotogramas (el juego); 5 s de ventana
+            // GAM-10: los instantes de llegada de la captura con más fotogramas de las que son un juego («juego» o la
+            // ventana que está delante); 5 s de ventana. Las demás (el escritorio, un navegador) solo mandan imagen
+            // cuando cambia algo y sus «tirones» no lo son
+            let front = capture::foreground_exe().filter(|e| !e.eq_ignore_ascii_case("explorer.exe"));
+            let is_game = |k: &str| k == "juego" || front.as_deref().is_some_and(|f| k.strip_prefix("ventana ").is_some_and(|e| e.eq_ignore_ascii_case(f)));
             let mut best: Vec<i64> = Vec::new();
-            for c in captures.values() {
+            for (k, c) in &captures {
                 let v = std::mem::take(&mut *c.times.lock().unwrap());
-                if v.len() > best.len() {
+                if is_game(k) && v.len() > best.len() {
                     best = v;
                 }
             }
@@ -2388,6 +2392,25 @@ fn memory_mb() -> (f64, f64) {
     (mb(pmc.WorkingSetSize), mb(pmc.PagefileUsage))
 }
 
+/// Qué abre una fuente de audio: si cambia (otro micro) hay que reabrirla.
+type AudioSpec = (SourceKind, Option<String>);
+
+fn audio_spec(a: &msa_core::AudioSource) -> AudioSpec {
+    (a.kind.clone(), a.device.clone())
+}
+
+/// Abre la captura de una fuente de audio de la configuración.
+fn start_audio(a: &msa_core::AudioSource) -> windows::core::Result<Source> {
+    Source::start(match &a.kind {
+        SourceKind::DesktopOutput => Device::DesktopOutput,
+        SourceKind::Microphone => Device::Microphone(a.device.clone()),
+        SourceKind::Web => Device::Web,
+        SourceKind::Media => Device::Media,
+        SourceKind::App(exe) => Device::App(exe.clone()),
+        SourceKind::DesktopExcept(exe) => Device::DesktopExcept(exe.clone()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3148,23 +3171,3 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
-
-/// Qué abre una fuente de audio: si cambia (otro micro) hay que reabrirla.
-type AudioSpec = (SourceKind, Option<String>);
-
-fn audio_spec(a: &msa_core::AudioSource) -> AudioSpec {
-    (a.kind.clone(), a.device.clone())
-}
-
-/// Abre la captura de una fuente de audio de la configuración.
-fn start_audio(a: &msa_core::AudioSource) -> windows::core::Result<Source> {
-    Source::start(match &a.kind {
-        SourceKind::DesktopOutput => Device::DesktopOutput,
-        SourceKind::Microphone => Device::Microphone(a.device.clone()),
-        SourceKind::Web => Device::Web,
-        SourceKind::Media => Device::Media,
-        SourceKind::App(exe) => Device::App(exe.clone()),
-        SourceKind::DesktopExcept(exe) => Device::DesktopExcept(exe.clone()),
-    })
-}
-

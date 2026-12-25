@@ -1022,7 +1022,7 @@ fn pretty(name: &str) -> (&'static str, String) {
         "ventana" => ("ventana", rest.to_string()),
         "juego" => ("ventana", "Juego".into()),
         "webcam" => ("camara", "Cámara".into()),
-        "web" => ("web", format!("Navegador · {}", rest.trim_start_matches("https://").trim_start_matches("http://"))),
+        "web" => ("web", format!("Navegador · {}", rest.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").trim_end_matches("/…"))),
         "imagen" => ("imagen", rest.to_string()),
         "video" => ("video", rest.to_string()),
         "presentación" => ("imagen", format!("Presentación {rest}")),
@@ -1177,8 +1177,11 @@ fn tool_window(ctx: &egui::Context, key: &str, title: &str, size: [f32; 2], open
     let level = if focused(egui::ViewportId::ROOT) || focused(id) { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size(size).with_min_inner_size([320.0, 220.0]).with_window_level(level);
     ctx.show_viewport_immediate(id, builder, |ui, _| {
+        // Esc la cierra, salvo si es para otra cosa: salir de un campo de texto o cerrar un menú abierto
+        let ctx = ui.ctx().clone();
+        let esc_closes = !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(&ctx);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(nebula::panel()).inner_margin(16)).show(ui, |ui| add(ui));
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
+        if ctx.input(|i| i.viewport().close_requested() || (esc_closes && i.key_pressed(egui::Key::Escape))) {
             *open = false;
         }
     });
@@ -1971,8 +1974,7 @@ mod tests {
     fn audio_ids_for_new_sources() {
         assert_eq!(panels::audio_id_of("Discord.exe"), "discord");
         assert_eq!(panels::audio_id_of("osu!.exe"), "osu");
-        let mut s = Shared::default();
-        s.audio = vec![AudioRow { id: "mic".into(), ..Default::default() }];
+        let s = Shared { audio: vec![AudioRow { id: "mic".into(), ..Default::default() }], ..Default::default() };
         assert_eq!(panels::free_audio_id(&s, "mic"), "mic-2");
         assert_eq!(panels::free_audio_id(&s, "discord"), "discord");
     }

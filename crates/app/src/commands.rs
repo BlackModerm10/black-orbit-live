@@ -234,7 +234,9 @@ pub(super) fn scenes_action(cfg: &msa_core::Config, line: &str) -> Result<Action
                     } else {
                         None
                     };
-                    layers.push(msa_core::Layer { source, rect, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill: false, fx: Default::default(), name: None });
+                    // la cámara en su esquina la llena recortando: una 4:3 en el hueco 16:9 dejaba franjas y un margen distinto
+                    let fill = matches!(source, Visual::Webcam { .. }) && rect.is_some();
+                    layers.push(msa_core::Layer { source, rect, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill, fx: Default::default(), name: None });
                 }
                 "capa-quitar" => {
                     layers.remove(n()?);
@@ -323,6 +325,8 @@ pub(super) fn layer_name(v: &Visual) -> String {
         Visual::Window { exe } => format!("ventana {exe}"),
         Visual::Display { index } => format!("pantalla {}", index + 1),
         Visual::Webcam { .. } => "webcam".into(),
+        // una página local se reconoce por su archivo; una de internet, solo por el servidor (la ruta puede llevar un token)
+        Visual::Web { url, .. } if url.starts_with("file:") => format!("web {}", url.rsplit(['/', '\\']).next().unwrap_or(url).split(['?', '#']).next().unwrap_or("")),
         Visual::Web { url, .. } => format!("web {}", msa_core::mask_url(url)),
         Visual::Color { color } => format!("color {color}"),
         Visual::Image { path } => format!("imagen {}", Path::new(path).file_name().map_or(path.clone(), |f| f.to_string_lossy().into_owned())),

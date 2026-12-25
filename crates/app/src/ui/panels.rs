@@ -78,7 +78,20 @@ impl Viewer<'_> {
                             let mut job = egui::text::LayoutJob::simple("Añade fuentes abajo o arrastra aquí imágenes y vídeos".into(), egui::FontId::proportional(13.0), nebula::muted(), area.width() - 24.0);
                             job.halign = egui::Align::Center;
                             let g = ui.painter().layout_job(job);
+                            let below = area.center().y + 4.0 + g.size().y + 12.0;
                             ui.painter().galley(area.center() + egui::vec2(0.0, 4.0), g, nebula::muted());
+                            // el atajo a la vista: el mismo menú que el «+» de Fuentes, para este lienzo
+                            let btn = egui::Rect::from_center_size(egui::pos2(area.center().x, below + 14.0), egui::vec2(150.0, 28.0));
+                            if area.contains_rect(btn) {
+                                let add = ui.put(btn, primary("+ Añadir fuente", nebula::accent()));
+                                egui::Popup::menu(&add).show(|ui| {
+                                    if let Some(k) = source_menu(ui) {
+                                        self.edit.add_kind = Some(k);
+                                        self.edit.add_to = i;
+                                        ui.close();
+                                    }
+                                });
+                            }
                         }
                         if dragging {
                             ui.painter().rect_filled(area, 6.0, nebula::accent().gamma_multiply(0.18));
@@ -398,8 +411,11 @@ impl Viewer<'_> {
                 if mics.is_empty() {
                     ui.label(RichText::new("No hay micrófonos conectados").small().color(nebula::muted()));
                 }
-                for (id, name, _) in &mics {
-                    if ui.button(name).clicked() {
+                for (id, name, default) in &mics {
+                    // ya en el mezclador (elegido o, si es el predeterminado, el de «Predeterminado de Windows»)
+                    let used = s.audio.iter().any(|a| a.mic && (a.device.as_deref() == Some(id.as_str()) || (*default && a.device.is_none())));
+                    let text = if used { RichText::new(format!("{name} · ya está")).color(nebula::muted()) } else { RichText::new(name) };
+                    if ui.button(text).on_hover_text(if used { "Ya lo tienes en el mezclador: así sale dos veces" } else { "Añadirlo como otra fuente" }).clicked() {
                         cmds.push(format!("audio-nueva {} micro {id}", free_audio_id(s, "mic")));
                         ui.close();
                     }
@@ -515,6 +531,9 @@ impl Viewer<'_> {
         let live = s.dests.iter().any(|d| d.3 && d.2);
         // MUL-20: grupos de destinos encendidos («Solo Twitch», «Todo»): un botón con su menú, para que la columna
         // no se ensanche (con el cuadro de nombre a la vista se salía y cortaba los botones de las filas)
+        // con uno o ninguno no hay nada que agrupar (salvo grupos guardados de antes)
+        let configured = s.dests.iter().filter(|d| d.3).count() + s.config_dests.iter().filter(|c| !s.dests.iter().any(|d| d.0 == c.0)).count();
+        if configured >= 2 || !s.dest_groups.is_empty() {
         let groups = ui.add(egui::Button::new(RichText::new("Grupos…").small()).small()).on_hover_text("Cargar o guardar qué destinos van encendidos («Solo Twitch», «Todo»…)");
         egui::Popup::menu(&groups).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(240.0);
@@ -553,6 +572,7 @@ impl Viewer<'_> {
                 }
             });
         });
+        }
         egui::ScrollArea::vertical().id_salt("destinos").auto_shrink([false; 2]).show(ui, |ui| {
             for (id, line, on, ..) in s.dests.iter().filter(|d| d.3) {
                 let keyless = s.keyless.contains(id);
@@ -573,7 +593,7 @@ impl Viewer<'_> {
                         let (text, c) = if !s.config_dests.iter().any(|c| &c.0 == id) {
                             ("Quitado".to_string(), nebula::PINK)
                         } else if keyless && !*on {
-                            ("Falta la clave de emisión".to_string(), nebula::YELLOW)
+                            ("Sin clave".to_string(), nebula::YELLOW)
                         } else if s.too_fast.contains(id) && !*on {
                             (format!("A {} FPS: la plataforma no pasa de 60", s.fps.1), nebula::YELLOW)
                         } else if *on {
@@ -720,7 +740,12 @@ impl Viewer<'_> {
                     e.preflight = None;
                 }
             }
-            ui.vertical_centered(|ui| ui.label(RichText::new(format!("Emitirás a {} destino{} a la vez", armed.len(), if armed.len() == 1 { "" } else { "s" })).small().color(nebula::muted())));
+            let hint = match armed.len() {
+                0 => "Conecta un destino (a la izquierda) para emitir".to_string(),
+                1 => "Emitirás a 1 destino".to_string(),
+                n => format!("Emitirás a {n} destinos a la vez"),
+            };
+            ui.vertical_centered(|ui| ui.label(RichText::new(hint).small().color(nebula::muted())));
         } else {
             if ui.vertical_centered(|ui| ui.add_enabled(!just_toggled(ui, "emision"), primary("Detener transmisión", nebula::LIVE).min_size(egui::vec2(w, 36.0)))).inner.clicked() {
                 // con delay pendiente se pregunta (DEL-12): enviar lo que falta o cortar ya
