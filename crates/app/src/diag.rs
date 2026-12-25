@@ -312,7 +312,7 @@ pub fn write_report(config_file: &str) -> io::Result<PathBuf> {
     let _ = writeln!(r, "\n## Audio (dispositivos predeterminados)");
     for (label, dev) in [
         ("Escritorio", audio::Device::DesktopOutput),
-        ("Micrófono", audio::Device::Microphone),
+        ("Micrófono", audio::Device::Microphone(None)),
     ] {
         let name = audio::Source::start(dev)
             .map_or_else(|e| format!("no disponible ({e})"), |s| s.name.clone());

@@ -601,13 +601,18 @@ impl FrameSlot {
     }
 }
 
-/// Copia reducida de un lienzo para la vista previa de la interfaz (EST-03). Se lee de la GPU un ciclo después
-/// de dibujarla y sin esperar: el reloj de 60 FPS nunca se para por ella.
+/// Copia reducida de un lienzo para la vista previa de la interfaz (EST-03). Se lee de la GPU sin esperar, de una
+/// rueda de copias: la de un tick antes a veces aún no estaba (a 60 FPS la GPU tiene 16 ms y comparte con el resto)
+/// y se perdía la imagen; con tres se lee la más nueva ya terminada y el reloj nunca se para por ella.
 pub struct Preview {
     tex: Texture,
-    staging: ID3D11Texture2D,
-    pending: bool,
+    staging: Vec<ID3D11Texture2D>,
+    /// Copias pedidas y aún no leídas, de la más vieja a la más nueva (índices de `staging`).
+    pending: std::collections::VecDeque<usize>,
 }
+
+/// Copias en vuelo de cada vista previa.
+const PREVIEW_RING: usize = 3;
 
 /// El tamaño de una vista previa con el lado largo de `long`. En enteros: con `f32`, 22 anchos de un lienzo de
 /// 1920 daban un píxel menos, el motor la rehacía en cada tick (no era del tamaño pedido) y no salía ninguna imagen.
@@ -633,41 +638,68 @@ impl Preview {
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             ..Default::default()
         };
-        let mut st = None;
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut st))? };
-        Ok(Self { tex, staging: st.unwrap(), pending: false })
+        let mut staging = Vec::with_capacity(PREVIEW_RING);
+        for _ in 0..PREVIEW_RING {
+            let mut st = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut st))? };
+            staging.push(st.unwrap());
+        }
+        Ok(Self { tex, staging, pending: Default::default() })
     }
 
     pub fn size(&self) -> (u32, u32) {
         self.tex.size
     }
 
-    /// Devuelve los píxeles BGRA de la copia anterior si la GPU ya la terminó, y pide la siguiente.
+    /// Los píxeles BGRA de la copia más vieja que la GPU ya terminó, y pide otra.
     pub fn frame(&mut self, comp: &Compositor, canvas: &Texture) -> Result<Option<Vec<u8>>> {
         let ctx = &comp.ctx;
         let mut out = None;
-        if self.pending {
+        // una por llamada y en orden: la GPU las termina a ráfagas (dos a la vez tras un tick sin ninguna) y quedarse
+        // con la más nueva dejaba un hueco; así llegan al ritmo del motor, con un tick más de retraso como mucho.
+        // Solo con la rueda llena se salta a la más nueva, para no ir cada vez más atrasada
+        while let Some(&i) = self.pending.front() {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            match unsafe { ctx.Map(&self.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)) } {
+            match unsafe { ctx.Map(&self.staging[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)) } {
                 Ok(()) => {
+                    self.pending.pop_front();
+                    if self.pending.len() + 1 == self.staging.len() {
+                        let mut next = D3D11_MAPPED_SUBRESOURCE::default();
+                        let j = self.pending[0];
+                        if unsafe { ctx.Map(&self.staging[j], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut next)) }.is_ok() {
+                            unsafe {
+                                ctx.Unmap(&self.staging[j], 0);
+                                ctx.Unmap(&self.staging[i], 0);
+                            }
+                            continue;
+                        }
+                    }
                     let (w, h) = self.tex.size;
                     let mut px = Vec::with_capacity((w * h * 4) as usize);
                     for y in 0..h as usize {
                         let row = unsafe { (m.pData as *const u8).add(y * m.RowPitch as usize) };
                         px.extend_from_slice(unsafe { std::slice::from_raw_parts(row, w as usize * 4) });
                     }
-                    unsafe { ctx.Unmap(&self.staging, 0) };
-                    (out, self.pending) = (Some(px), false);
+                    unsafe { ctx.Unmap(&self.staging[i], 0) };
+                    out = Some(px);
+                    break;
                 }
-                Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+                Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => break,
                 Err(e) => return Err(e),
             }
         }
+        // con todas en vuelo no se pide otra: la GPU va atrasada y una más solo la cargaría
+        let Some(free) = (0..self.staging.len()).find(|i| !self.pending.contains(i)) else { return Ok(out) };
         let (w, h) = self.tex.size;
         let full = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
         comp.draw(&self.tex, [0.0, 0.0, 0.0, 1.0], &[Layer { opaque: true, ..Layer::full(canvas, full) }])?;
-        unsafe { ctx.CopyResource(&self.staging, &self.tex.tex) };
-        self.pending = true;
+        unsafe {
+            ctx.CopyResource(&self.staging[free], &self.tex.tex);
+            // sin Flush la copia se queda en la cola del contexto hasta que otra cosa la envíe: sin emitir nadie lo
+            // hace, y al ir a leerla aún no había empezado
+            ctx.Flush();
+        }
+        self.pending.push_back(free);
         Ok(out)
     }
 }
@@ -819,6 +851,22 @@ mod tests {
         let px = px.expect("la copia llega en < 1 s");
         assert_eq!(px.len(), 360 * 640 * 4);
         assert_eq!(&px[..4], &[0, 255, 0, 255], "verde en BGRA");
+        // pidiendo seguido sin esperar no se acumulan más copias que las de la rueda, y llega la más nueva
+        comp.draw(&canvas, [1.0, 0.0, 0.0, 1.0], &[]).unwrap();
+        for _ in 0..10 {
+            p.frame(&comp, &canvas).unwrap();
+            assert!(p.pending.len() <= PREVIEW_RING);
+        }
+        let px = (0..200).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            p.frame(&comp, &canvas).unwrap()
+        });
+        assert!(px.is_some(), "sigue llegando");
+        let last = (0..200).filter_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            p.frame(&comp, &canvas).unwrap()
+        }).last();
+        assert_eq!(&last.unwrap()[..4], &[0, 0, 255, 255], "rojo: acaba llegando la nueva");
     }
 
     #[test]

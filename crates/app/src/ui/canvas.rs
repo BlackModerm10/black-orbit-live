@@ -88,6 +88,16 @@ pub(super) fn layer_menu(ui: &mut egui::Ui, (scene, canvas): (&str, &str), size:
     let (cw, ch) = (size.0 as i32, size.1 as i32);
     item(ui, !b.locked, "Llenar lienzo", format!("capa {scene} {canvas} {li} completa"));
     item(ui, !b.locked, "Centrar", format!("capa {scene} {canvas} {li} {} {} {w} {h}", (cw - w) / 2, (ch - h) / 2));
+    // a una esquina o a una mitad en un clic (la cámara abajo a la derecha, el chat a un lado…)
+    ui.add_enabled_ui(!b.locked, |ui| {
+        ui.menu_button("Colocar", |ui| {
+            ui.set_min_width(200.0);
+            for (text, spot) in PLACES {
+                let [x, y, pw, ph] = place((cw, ch), (w, h), *spot);
+                item(ui, true, text, format!("capa {scene} {canvas} {li} {x} {y} {pw} {ph}"));
+            }
+        });
+    });
     item(ui, !b.locked && b.rotation != 0.0, "Quitar giro", format!("rotar {scene} {canvas} {li} 0"));
     item(ui, !b.locked && b.crop != [0; 4], "Quitar recorte", format!("recorte {scene} {canvas} {li} 0 0 0 0"));
     ui.separator();
@@ -101,6 +111,40 @@ pub(super) fn layer_menu(ui: &mut egui::Ui, (scene, canvas): (&str, &str), size:
         ui.close();
     }
     ask
+}
+
+/// Sitios a los que se manda una capa con «Colocar».
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Spot {
+    Corner(bool, bool),
+    Half(bool),
+}
+
+const PLACES: &[(&str, Spot)] = &[
+    ("Arriba a la izquierda", Spot::Corner(false, false)),
+    ("Arriba a la derecha", Spot::Corner(true, false)),
+    ("Abajo a la izquierda", Spot::Corner(false, true)),
+    ("Abajo a la derecha", Spot::Corner(true, true)),
+    ("Mitad izquierda", Spot::Half(false)),
+    ("Mitad derecha", Spot::Half(true)),
+];
+
+/// Dónde queda una capa de `w`×`h` en un lienzo `cw`×`ch` al colocarla en `spot`. En una esquina conserva su
+/// tamaño si cabe con margen; si es casi del lienzo (no se notaría), pasa a un cuarto del ancho con su forma.
+/// En una mitad ocupa esa mitad entera.
+pub(super) fn place((cw, ch): (i32, i32), (w, h): (i32, i32), spot: Spot) -> [i32; 4] {
+    match spot {
+        Spot::Half(right) => [if right { cw / 2 } else { 0 }, 0, cw / 2, ch],
+        Spot::Corner(right, bottom) => {
+            let m = cw.min(ch) / 40;
+            let (mut w, mut h) = (w.max(2), h.max(2));
+            if w > cw * 3 / 4 || h > ch * 3 / 4 {
+                let nw = cw / 4;
+                (w, h) = (nw, (h as i64 * nw as i64 / w as i64) as i32);
+            }
+            [if right { cw - w - m } else { m }, if bottom { ch - h - m } else { m }, w, h]
+        }
+    }
 }
 
 /// Cabecera de un filtro de vídeo: título, casilla para encenderlo o apagarlo sin perder sus valores (si tiene)

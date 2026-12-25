@@ -281,13 +281,10 @@ impl Viewer<'_> {
             }
             let plus = icon_button(ui, Icon::Plus, nebula::muted(), "Añadir fuente");
             egui::Popup::menu(&plus).show(|ui| {
-                ui.set_min_width(220.0);
-                for k in SrcKind::ALL {
-                    if ui.button(k.label()).clicked() {
-                        e.add_kind = Some(k);
-                        e.add_to = lane;
-                        ui.close();
-                    }
+                if let Some(k) = source_menu(ui) {
+                    e.add_kind = Some(k);
+                    e.add_to = lane;
+                    ui.close();
                 }
                 // atajos del chat en pantalla (CHA-15): una capa web con la página del servidor local ya puesta
                 if s.chat_port != 0 {
@@ -392,7 +389,36 @@ impl Viewer<'_> {
     pub(super) fn mixer(&mut self, ui: &mut egui::Ui) {
         let (s, cmds) = (self.s, &mut *self.cmds);
         let e = &mut *self.edit;
-        head(ui, "Mezclador de audio", |_| {});
+        let (mics, apps) = audio_devices();
+        head(ui, "Mezclador de audio", |ui| {
+            let plus = icon_button(ui, Icon::Plus, nebula::muted(), "Añadir audio: otro micrófono o el sonido de una app");
+            egui::Popup::menu(&plus).show(|ui| {
+                ui.set_min_width(240.0);
+                ui.label(RichText::new("Micrófono").small().color(nebula::muted()));
+                if mics.is_empty() {
+                    ui.label(RichText::new("No hay micrófonos conectados").small().color(nebula::muted()));
+                }
+                for (id, name, _) in &mics {
+                    if ui.button(name).clicked() {
+                        cmds.push(format!("audio-nueva {} micro {id}", free_audio_id(s, "mic")));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Solo el sonido de una app").small().color(nebula::muted()));
+                let taken = |exe: &str| s.audio.iter().any(|a| a.id == audio_id_of(exe));
+                let playing: Vec<&String> = apps.iter().filter(|exe| !taken(exe)).collect();
+                if playing.is_empty() {
+                    ui.label(RichText::new("Ninguna app está sonando ahora: ábrela y ponla a sonar").small().color(nebula::muted()));
+                }
+                for exe in playing {
+                    if ui.button(exe.trim_end_matches(".exe")).on_hover_text("Por ejemplo Discord o Spotify en su propio canal, con su volumen").clicked() {
+                        cmds.push(format!("audio-nueva {} app {exe}", free_audio_id(s, &audio_id_of(exe))));
+                        ui.close();
+                    }
+                }
+            });
+        });
         let mut peak = |id: &str, level: f32| {
             let p = e.peaks.entry(id.to_string()).or_insert((0.0, Instant::now()));
             if level >= p.0 || p.1.elapsed() > Duration::from_millis(1500) {
@@ -424,7 +450,11 @@ impl Viewer<'_> {
                         }
                     });
                 });
-                ui.label(RichText::new(&a.name).small().color(nebula::muted()));
+                if a.mic {
+                    mic_picker(ui, a, &mics, cmds);
+                } else {
+                    ui.label(RichText::new(&a.name).small().color(nebula::muted()));
+                }
                 hmeter(ui, if a.muted { 0.0 } else { a.level }, pk);
                 ui.horizontal(|ui| {
                     let (color, tip) = if a.muted { (nebula::LIVE, "Activar") } else { (nebula::muted(), "Silenciar") };
@@ -483,40 +513,45 @@ impl Viewer<'_> {
             });
         });
         let live = s.dests.iter().any(|d| d.3 && d.2);
-        // MUL-20: grupos de destinos encendidos («Solo Twitch», «Todo»)
-        ui.horizontal(|ui| {
-            let r = egui::ComboBox::from_id_salt("grupos").selected_text("Grupo").width(80.0).show_ui(ui, |ui| {
-                if s.dest_groups.is_empty() {
-                    ui.label(RichText::new("Aún no hay grupos").small().color(nebula::muted()));
-                }
-                for (name, on) in &s.dest_groups {
-                    if ui.selectable_label(false, name).on_hover_text(if on.is_empty() { "Ninguno".to_string() } else { on.join(", ") }).clicked() {
-                        cmds.push(format!("grupo-destinos cargar {name}"));
-                        e.off_dests = s.dests.iter().filter(|d| d.3 && !on.contains(&d.0)).map(|d| d.0.clone()).collect();
-                        // en directo se inician los que entran y se paran los que salen, como con el interruptor
-                        if live {
-                            for d in s.dests.iter().filter(|d| d.3) {
-                                match (on.contains(&d.0), d.2) {
-                                    (true, false) if !s.keyless.contains(&d.0) => cmds.push(format!("iniciar {}", d.0)),
-                                    (false, true) => cmds.push(format!("parar {}", d.0)),
-                                    _ => {}
-                                }
+        // MUL-20: grupos de destinos encendidos («Solo Twitch», «Todo»): un botón con su menú, para que la columna
+        // no se ensanche (con el cuadro de nombre a la vista se salía y cortaba los botones de las filas)
+        let groups = ui.add(egui::Button::new(RichText::new("Grupos…").small()).small()).on_hover_text("Cargar o guardar qué destinos van encendidos («Solo Twitch», «Todo»…)");
+        egui::Popup::menu(&groups).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(240.0);
+            if s.dest_groups.is_empty() {
+                ui.label(RichText::new("Aún no hay grupos").small().color(nebula::muted()));
+            }
+            for (name, on) in &s.dest_groups {
+                if ui.button(name).on_hover_text(format!("Enciende {} y apaga los demás (Deshacer lo revierte)", if on.is_empty() { "ninguno".to_string() } else { on.join(", ") })).clicked() {
+                    cmds.push(format!("grupo-destinos cargar {name}"));
+                    e.off_dests = s.dests.iter().filter(|d| d.3 && !on.contains(&d.0)).map(|d| d.0.clone()).collect();
+                    // en directo se inician los que entran y se paran los que salen, como con el interruptor
+                    if live {
+                        for d in s.dests.iter().filter(|d| d.3) {
+                            match (on.contains(&d.0), d.2) {
+                                (true, false) if !s.keyless.contains(&d.0) => cmds.push(format!("iniciar {}", d.0)),
+                                (false, true) => cmds.push(format!("parar {}", d.0)),
+                                _ => {}
                             }
                         }
                     }
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Guardar los encendidos ahora como…").small().color(nebula::muted()));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut e.group_name).hint_text("nombre").desired_width(130.0));
+                let name = e.group_name.trim().to_string();
+                if ui.add_enabled(!name.is_empty(), egui::Button::new("Guardar").small()).clicked() {
+                    cmds.push(format!("grupo-destinos guardar {name}"));
+                    e.group_name.clear();
+                }
+                if s.dest_groups.iter().any(|g| g.0 == name) && ui.small_button("Borrar").clicked() {
+                    cmds.push(format!("grupo-destinos borrar {name}"));
+                    e.group_name.clear();
                 }
             });
-            r.response.on_hover_text("Cargar un grupo: enciende sus destinos y apaga los demás (Deshacer lo revierte)");
-            ui.add(egui::TextEdit::singleline(&mut e.group_name).hint_text("nombre").desired_width(90.0));
-            let name = e.group_name.trim().to_string();
-            if ui.add_enabled(!name.is_empty(), egui::Button::new("Guardar").small()).on_hover_text("Guarda los destinos encendidos ahora con ese nombre").clicked() {
-                cmds.push(format!("grupo-destinos guardar {name}"));
-                e.group_name.clear();
-            }
-            if s.dest_groups.iter().any(|g| g.0 == name) && ui.small_button("Borrar").clicked() {
-                cmds.push(format!("grupo-destinos borrar {name}"));
-                e.group_name.clear();
-            }
         });
         egui::ScrollArea::vertical().id_salt("destinos").auto_shrink([false; 2]).show(ui, |ui| {
             for (id, line, on, ..) in s.dests.iter().filter(|d| d.3) {
@@ -864,6 +899,69 @@ pub(super) fn preflight(s: &Shared, off: &std::collections::BTreeSet<String>, id
     w
 }
 
+/// Micrófonos conectados (id, nombre, predeterminado) y apps que suenan, leídos en otro hilo cada 3 s: preguntar a
+/// Windows tarda unos milisegundos y la ventana no debe esperar. Empieza a leerse la primera vez que se pide.
+pub(super) fn audio_devices() -> (Vec<(String, String, bool)>, Vec<String>) {
+    type Lists = (Vec<(String, String, bool)>, Vec<String>);
+    static LISTS: std::sync::Mutex<Option<Lists>> = std::sync::Mutex::new(None);
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                let mics = audio::microphones().unwrap_or_default();
+                let mut apps = audio::apps_playing_audio().unwrap_or_default();
+                // la propia app (y su navegador) ya tienen su fuente
+                apps.retain(|e| !e.eq_ignore_ascii_case("blackorbit.exe") && !e.eq_ignore_ascii_case("msedgewebview2.exe"));
+                *LISTS.lock().unwrap() = Some((mics, apps));
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    });
+    LISTS.lock().unwrap().clone().unwrap_or_default()
+}
+
+/// Nombre corto de la fuente del sonido de una app: «Discord.exe» → «discord».
+pub(super) fn audio_id_of(exe: &str) -> String {
+    let stem = exe.strip_suffix(".exe").or(exe.strip_suffix(".EXE")).unwrap_or(exe);
+    stem.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect::<String>().trim_matches('-').to_string()
+}
+
+/// `base` si está libre; si no, `base-2`, `base-3`…
+pub(super) fn free_audio_id(s: &Shared, base: &str) -> String {
+    let base = if base.is_empty() { "audio" } else { base };
+    let taken = |id: &str| s.audio.iter().any(|a| a.id == id);
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap()
+}
+
+/// Qué micrófono usa la fuente: el predeterminado de Windows (y lo sigue si cambia) o uno concreto.
+fn mic_picker(ui: &mut egui::Ui, a: &AudioRow, mics: &[(String, String, bool)], cmds: &mut Vec<String>) {
+    let default = mics.iter().find(|m| m.2).map(|m| m.1.as_str());
+    let shown = match &a.device {
+        None => format!("Predeterminado · {}", default.unwrap_or(&a.name)),
+        Some(id) => mics.iter().find(|m| &m.0 == id).map_or_else(|| format!("{} (desconectado)", a.name), |m| m.1.clone()),
+    };
+    egui::ComboBox::from_id_salt(("micro", &a.id))
+        .selected_text(RichText::new(shown).small().color(nebula::muted()))
+        .width(ui.available_width().min(260.0))
+        .show_ui(ui, |ui| {
+            let t = format!("Predeterminado de Windows{}", default.map_or(String::new(), |d| format!(" ({d})")));
+            if ui.selectable_label(a.device.is_none(), t).on_hover_text("Si cambias el micro predeterminado en Windows, la app cambia con él").clicked() && a.device.is_some() {
+                cmds.push(format!("micro {} predeterminado", a.id));
+            }
+            for (id, name, _) in mics {
+                if ui.selectable_label(a.device.as_ref() == Some(id), name).clicked() && a.device.as_ref() != Some(id) {
+                    cmds.push(format!("micro {} {id}", a.id));
+                }
+            }
+            if mics.is_empty() {
+                ui.label(RichText::new("No hay micrófonos conectados").small().color(nebula::muted()));
+            }
+        });
+}
+
 /// Opciones de una fuente de audio (engranaje del mezclador).
 pub(super) fn audio_menu(ui: &mut egui::Ui, s: &Shared, a: &AudioRow, aux: &mut HashMap<String, (f32, u32, Instant)>, cmds: &mut Vec<String>) {
     ui.set_min_width(260.0);
@@ -1042,6 +1140,10 @@ pub(super) fn audio_menu(ui: &mut egui::Ui, s: &Shared, a: &AudioRow, aux: &mut 
         .changed()
     {
         cmds.push(format!("escuchar-sin-filtros {} {}", a.id, if raw { "si" } else { "no" }));
+    }
+    ui.add_space(6.0);
+    if ui.button(RichText::new("Quitar del mezclador").color(nebula::PINK)).on_hover_text("Deja de capturarse; Ctrl+Z la recupera con todos sus ajustes").clicked() {
+        cmds.push(format!("audio-quitar {}", a.id));
     }
 }
 

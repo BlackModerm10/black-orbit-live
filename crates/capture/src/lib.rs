@@ -1,11 +1,13 @@
 ﻿//! Captura de ventanas con Windows Graphics Capture (sin inyección en el proceso del juego).
 
 mod media;
+mod thumbs;
 mod webcam;
 
 use std::sync::Mutex;
 
 pub use media::{MediaFile, shuffle};
+pub use thumbs::Thumbs;
 pub use webcam::{Webcam, list_cameras};
 
 use windows::{
@@ -99,7 +101,8 @@ pub fn monitor_rects() -> Vec<[i32; 4]> {
 /// Ventanas visibles con título, para elegir qué capturar: (ejecutable, título), sin repetir ejecutable.
 pub fn list_windows() -> Vec<(String, String)> {
     // ventanas de Windows que salen como visibles pero no son nada que capturar (o son esta misma app)
-    const SYSTEM: [&str; 8] = ["ApplicationFrameHost.exe", "TextInputHost.exe", "SystemSettings.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "LockApp.exe", "blackorbit.exe"];
+    // msedgewebview2: suelto (sin dueño) solo sale el navegador de nuestras capas web
+    const SYSTEM: [&str; 9] = ["ApplicationFrameHost.exe", "TextInputHost.exe", "SystemSettings.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "LockApp.exe", "blackorbit.exe", "msedgewebview2.exe"];
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let v = unsafe { &mut *(lp.0 as *mut Vec<(String, String)>) };
         let mut title = [0u16; 256];
@@ -122,6 +125,31 @@ pub fn list_windows() -> Vec<(String, String)> {
     v
 }
 
+/// Una ventana de este proceso por su título exacto (las ventanas aparte de la interfaz, como «Añadir»).
+pub fn own_window_titled(title: &str) -> Option<isize> {
+    struct Search {
+        title: Vec<u16>,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lp.0 as *mut Search) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == std::process::id() {
+            let mut buf = [0u16; 256];
+            let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) } as usize;
+            if buf[..n] == s.title[..] {
+                s.found = Some(hwnd.0 as isize);
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut s = Search { title: title.encode_utf16().collect(), found: None };
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut s as *mut _ as isize)) };
+    s.found
+}
+
 /// Ejecutable de la ventana que tiene el foco (la que está delante), p. ej. «osu!.exe».
 pub fn foreground_exe() -> Option<String> {
     let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
@@ -137,6 +165,13 @@ pub fn own_window_visible_beside_foreground() -> bool {
     let Some(exe) = std::env::current_exe().ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned())) else { return false };
     let Some(own) = find_window_by_process(&exe) else { return false };
     unsafe { !IsIconic(own).as_bool() && MonitorFromWindow(own, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) }
+}
+
+/// La ventana `title` de este proceso está minimizada (nadie ve su vista previa). Por título y no por ejecutable:
+/// minimizada no es la más grande, y con otra instancia abierta se miraría la suya.
+pub fn own_window_minimized(title: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    own_window_titled(title).is_some_and(|w| unsafe { IsIconic(HWND(w as _)) }.as_bool())
 }
 
 fn process_exe_name(pid: u32) -> Option<String> {

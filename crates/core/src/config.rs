@@ -690,8 +690,10 @@ impl PerfProfile {
         Self::ALL.into_iter().find(|p| p.name() == name)
     }
 
-    pub fn preview_fps(self) -> u32 {
-        if self == PerfProfile::Rendimiento { 10 } else { 30 }
+    /// FPS de la vista previa con el lienzo a `canvas_fps`: la del lienzo (como OBS) hasta 60; a 30 en
+    /// rendimiento, que con un PC justo cada copia a la ventana cuenta.
+    pub fn preview_fps(self, canvas_fps: u32) -> u32 {
+        canvas_fps.clamp(1, if self == PerfProfile::Rendimiento { 30 } else { 60 })
     }
 
     /// El procesador de vídeo escala pidiendo calidad en vez de velocidad.
@@ -1241,6 +1243,9 @@ pub struct AudioSource {
     /// No sale en el mezclador (MIX-12); sigue sonando y se ajusta desde Ajustes › Audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_in_mixer: bool,
+    /// Micrófono concreto (id de Windows del dispositivo); `None` = el predeterminado de Windows, que se sigue si cambia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// Un filtro en la cadena de una fuente: apagado se queda en su sitio con sus valores, pero no actúa (FAU-18).
@@ -1550,7 +1555,7 @@ impl FilterSlot {
 
 impl AudioSource {
     pub fn new(id: &str, kind: SourceKind) -> Self {
-        Self { id: id.into(), kind, volume: 1.0, muted: false, balance: 0.0, mono: false, monitor: false, delay_ms: 0, muted_on: Vec::new(), filters: Vec::new(), hidden_in_mixer: false }
+        Self { id: id.into(), kind, volume: 1.0, muted: false, balance: 0.0, mono: false, monitor: false, delay_ms: 0, muted_on: Vec::new(), filters: Vec::new(), hidden_in_mixer: false, device: None }
     }
 }
 

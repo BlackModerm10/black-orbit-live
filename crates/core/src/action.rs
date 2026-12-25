@@ -23,6 +23,11 @@ pub enum Action {
     SetMixerHidden { source: String, hidden: bool },
     /// Lleva la fuente al puesto `to` de la lista (MIX-14): el orden del mezclador.
     MoveSource { source: String, to: usize },
+    /// El micrófono de una fuente de micro (`None` = el predeterminado de Windows). Cambia al momento.
+    SetAudioDevice { source: String, device: Option<String> },
+    /// Una fuente de audio nueva en el puesto `at` del mezclador (al final si no cabe). Suena al momento.
+    AddAudioSource { source: crate::config::AudioSource, at: usize },
+    RemoveAudioSource { id: String },
     /// Volumen propio de `source` en `scene` (MIX-13); `None` = el global.
     SetSceneVolume { scene: String, source: String, volume: Option<f32> },
     SetScene { scene: String },
@@ -187,6 +192,40 @@ impl Action {
                 let a = cfg.audio.remove(from);
                 cfg.audio.insert((*to).min(cfg.audio.len()), a);
                 Ok(Action::MoveSource { source: source.clone(), to: from })
+            }
+            Action::SetAudioDevice { source, device } => {
+                let s = cfg.source_mut(source)?;
+                if s.kind != crate::config::SourceKind::Microphone {
+                    return Err(format!("«{source}» no es un micrófono: solo a los micros se les elige dispositivo"));
+                }
+                if device.as_deref().is_some_and(|d| d.trim().is_empty() || d.chars().any(char::is_whitespace)) {
+                    return Err("id de dispositivo no válido".into());
+                }
+                let old = std::mem::replace(&mut s.device, device.clone());
+                Ok(Action::SetAudioDevice { source: source.clone(), device: old })
+            }
+            Action::AddAudioSource { source, at } => {
+                let id = source.id.trim();
+                if id.is_empty() || id != source.id || id.chars().any(char::is_whitespace) || id.starts_with('#') {
+                    return Err(format!("nombre de fuente no válido: «{}» (sin espacios)", source.id));
+                }
+                if cfg.audio.iter().any(|a| a.id == source.id) {
+                    return Err(format!("ya hay una fuente de audio «{id}»"));
+                }
+                if !(0.0..=MAX_VOLUME).contains(&source.volume) {
+                    return Err(format!("volumen fuera de rango: {}", source.volume));
+                }
+                if source.device.is_some() && source.kind != crate::config::SourceKind::Microphone {
+                    return Err("solo a los micros se les elige dispositivo".into());
+                }
+                cfg.audio.insert((*at).min(cfg.audio.len()), source.clone());
+                Ok(Action::RemoveAudioSource { id: source.id.clone() })
+            }
+            Action::RemoveAudioSource { id } => {
+                cfg.source_mut(id)?;
+                let at = cfg.audio.iter().position(|a| &a.id == id).unwrap();
+                let source = cfg.audio.remove(at);
+                Ok(Action::AddAudioSource { source, at })
             }
             Action::SetSceneVolume { scene, source, volume } => {
                 if let Some(v) = volume
@@ -645,6 +684,23 @@ mod tests {
         h.apply(&mut cfg, &Action::MoveSource { source: "multimedia".into(), to: 99 }).unwrap();
         let order: Vec<&str> = cfg.audio.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(order, ["mic", "escritorio", "alertas", "multimedia"]);
+        // micro concreto, fuentes nuevas y quitadas, con deshacer
+        h.apply(&mut cfg, &Action::SetAudioDevice { source: "mic".into(), device: Some("{0.0.1.00000000}.{abc}".into()) }).unwrap();
+        assert_eq!(cfg.source_mut("mic").unwrap().device.as_deref(), Some("{0.0.1.00000000}.{abc}"));
+        assert!(h.apply(&mut cfg, &Action::SetAudioDevice { source: "escritorio".into(), device: None }).is_err(), "el escritorio no es un micro");
+        h.undo(&mut cfg).unwrap();
+        assert_eq!(cfg.source_mut("mic").unwrap().device, None);
+        let mic2 = crate::config::AudioSource::new("mic-2", crate::config::SourceKind::Microphone);
+        h.apply(&mut cfg, &Action::AddAudioSource { source: mic2.clone(), at: 1 }).unwrap();
+        assert_eq!(cfg.audio[1].id, "mic-2");
+        assert!(h.apply(&mut cfg, &Action::AddAudioSource { source: mic2.clone(), at: 0 }).is_err(), "nombre repetido");
+        assert!(h.apply(&mut cfg, &Action::AddAudioSource { source: crate::config::AudioSource::new("con espacio", crate::config::SourceKind::Microphone), at: 0 }).is_err());
+        h.apply(&mut cfg, &Action::RemoveAudioSource { id: "mic-2".into() }).unwrap();
+        assert!(cfg.audio.iter().all(|a| a.id != "mic-2"));
+        h.undo(&mut cfg).unwrap();
+        assert_eq!(cfg.audio[1].id, "mic-2", "deshacer la devuelve a su puesto");
+        h.undo(&mut cfg).unwrap();
+        assert!(cfg.audio.iter().all(|a| a.id != "mic-2"));
         h.apply(&mut cfg, &Action::SetSceneVolume { scene: "pausa".into(), source: "mic".into(), volume: Some(0.3) }).unwrap();
         assert!(h.apply(&mut cfg, &Action::SetSceneVolume { scene: "pausa".into(), source: "mic".into(), volume: Some(3.0) }).is_err());
         assert_eq!(cfg.volume_now(&cfg.audio[0]), 1.0, "en «jugando» manda el global");
@@ -782,7 +838,7 @@ mod tests {
         h.apply(&mut cfg, &Action::SetAudioLead { ms: 80 }).unwrap();
         assert!(h.apply(&mut cfg, &Action::SetAudioLead { ms: 301 }).is_err());
         h.apply(&mut cfg, &Action::SetPerfProfile { profile: crate::config::PerfProfile::Rendimiento }).unwrap();
-        assert_eq!((cfg.video.audio_lead_ms, cfg.video.profile.preview_fps()), (80, 10));
+        assert_eq!((cfg.video.audio_lead_ms, cfg.video.profile.preview_fps(60)), (80, 30));
         h.undo(&mut cfg).unwrap();
         h.undo(&mut cfg).unwrap();
         assert_eq!((cfg.video.audio_lead_ms, cfg.video.profile), (40, crate::config::PerfProfile::Equilibrado));

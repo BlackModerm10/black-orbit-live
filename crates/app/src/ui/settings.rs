@@ -129,7 +129,8 @@ impl Viewer<'_> {
         // (cerrar una ventana y abrir otra en el mismo fotograma cierra la app)
         if let Some(k) = e.add_kind {
             let (mut open, mut done) = (true, false);
-            tool_window(ctx, "fuente", &format!("Añadir: {}", k.label()), [480.0, 460.0], &mut open, |ui| done |= e.add_ui(ui, k, s, cmds));
+            e.thumb_dest = format!("Añadir: {}", k.label());
+            tool_window(ctx, "fuente", &format!("Añadir: {}", k.label()), if k == SrcKind::Ventana { [660.0, 560.0] } else { [480.0, 460.0] }, &mut open, |ui| done |= e.add_ui(ui, k, s, cmds));
             if !open || done {
                 e.add_kind = None;
             }
@@ -508,8 +509,10 @@ impl Edit {
             std::thread::spawn(move || {
                 // cámaras y capturadoras (UVC: Elgato, etc.) incluidas
                 let (m, w, c) = (capture::list_monitors(), capture::list_windows(), capture::list_cameras().unwrap_or_default());
+                // la ventana más grande de cada ejecutable, la que se captura: su miniatura
+                let h = w.iter().filter_map(|(exe, _)| Some((exe.clone(), capture::find_window_by_process(exe)?.0 as isize))).collect();
                 let mut g = p.lock().unwrap();
-                (g.0, g.1, g.3) = (m, w, c);
+                (g.0, g.1, g.3, g.4) = (m, w, c, h);
             });
         }
         (g.0.clone(), g.1.clone())
@@ -534,8 +537,33 @@ impl Edit {
                 if monitors.is_empty() {
                     ui.label(RichText::new("Buscando pantallas…").color(nebula::muted()));
                 }
-                for (i, m) in monitors.iter().enumerate() {
-                    ui.radio_value(&mut self.add_pick.0, i, m);
+                // las pantallas como están colocadas en Windows: se elige haciendo clic en la que se quiere
+                let rects = capture::monitor_rects();
+                if rects.len() == monitors.len() && !rects.is_empty() {
+                    let (x0, y0) = (rects.iter().map(|r| r[0]).min().unwrap(), rects.iter().map(|r| r[1]).min().unwrap());
+                    let (x1, y1) = (rects.iter().map(|r| r[0] + r[2]).max().unwrap(), rects.iter().map(|r| r[1] + r[3]).max().unwrap());
+                    let (aw, ah) = (ui.available_width().min(440.0), 150.0);
+                    let k = (aw / (x1 - x0).max(1) as f32).min(ah / (y1 - y0).max(1) as f32);
+                    let (area, _) = ui.allocate_exact_size(egui::vec2(aw, (y1 - y0) as f32 * k), egui::Sense::hover());
+                    for (i, r) in rects.iter().enumerate() {
+                        let rect = egui::Rect::from_min_size(area.min + egui::vec2((r[0] - x0) as f32 * k, (r[1] - y0) as f32 * k), egui::vec2(r[2] as f32 * k, r[3] as f32 * k)).shrink(3.0);
+                        let resp = ui.interact(rect, ui.scope_id().with(("pantalla", i)), egui::Sense::click());
+                        let sel = self.add_pick.0 == i;
+                        let p = ui.painter();
+                        p.rect_filled(rect, 6.0, if sel { nebula::accent().gamma_multiply(0.3) } else if resp.hovered() { nebula::surface().gamma_multiply(1.4) } else { nebula::surface() });
+                        p.rect_stroke(rect, 6.0, egui::Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { nebula::accent() } else { nebula::border() }), egui::StrokeKind::Inside);
+                        p.text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(26.0), nebula::text());
+                        p.text(rect.center() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, format!("{}×{}", r[2], r[3]), egui::FontId::proportional(11.0), nebula::muted());
+                        if resp.clicked() {
+                            self.add_pick.0 = i;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(monitors.get(self.add_pick.0).map_or("", |m| m.as_str())).small().color(nebula::muted()));
+                } else {
+                    for (i, m) in monitors.iter().enumerate() {
+                        ui.radio_value(&mut self.add_pick.0, i, m);
+                    }
                 }
                 // FUE-04: una parte de la pantalla = la pantalla entera con recorte (el de cualquier capa)
                 let size = capture::monitor_rects().get(self.add_pick.0).map(|r| [r[2].max(1) as u32, r[3].max(1) as u32]);
@@ -563,32 +591,96 @@ impl Edit {
                 (!monitors.is_empty()).then(|| format!("pantalla {}", self.add_pick.0.min(monitors.len() - 1) + 1))
             }
             SrcKind::Ventana => {
-                ui.label(RichText::new("Si el juego está cerrado, aparece solo al abrirlo.").small().color(nebula::muted()));
-                ui.add_space(4.0);
-                egui::Frame::new().fill(nebula::bg()).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
-                        let windows = self.lists().1;
-                        if windows.is_empty() {
-                            ui.label(RichText::new("Buscando ventanas…").color(nebula::muted()));
-                        }
-                        for (exe, title) in windows {
-                            let text = format!("{exe}  ·  {}", title.chars().take(48).collect::<String>());
-                            if ui.selectable_label(self.add_pick.1 == exe, text).clicked() {
-                                self.add_pick.1 = exe;
-                            }
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.win_filter).hint_text("Buscar ventana…").desired_width(220.0));
+                    ui.label(RichText::new("Si el juego está cerrado, aparece solo al abrirlo.").small().color(nebula::muted()));
                 });
+                ui.add_space(6.0);
+                let (windows, hwnds) = {
+                    let w = self.lists().1;
+                    (w, self.pickers.lock().unwrap().4.clone())
+                };
+                let filter = self.win_filter.to_lowercase();
+                let shown: Vec<&(String, String)> = windows.iter().filter(|(exe, title)| filter.is_empty() || exe.to_lowercase().contains(&filter) || title.to_lowercase().contains(&filter)).collect();
+                let mut add_now = false;
+                egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                    if windows.is_empty() {
+                        ui.label(RichText::new("Buscando ventanas…").color(nebula::muted()));
+                    } else if shown.is_empty() {
+                        ui.label(RichText::new("Ninguna ventana coincide").color(nebula::muted()));
+                    }
+                    // tarjetas con la ventana en vivo (como Alt+Tab): se reconoce el juego de un vistazo
+                    let ppp = ui.ctx().pixels_per_point();
+                    let px = |r: egui::Rect| [(r.min.x * ppp).round() as i32, (r.min.y * ppp).round() as i32, (r.max.x * ppp).round() as i32, (r.max.y * ppp).round() as i32];
+                    let clip = px(ui.clip_rect());
+                    let cols = ((ui.available_width() + 8.0) / 152.0).floor().max(1.0) as usize;
+                    let tile_w = (ui.available_width() - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+                    for chunk in shown.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for (exe, title) in chunk {
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile_w, tile_w * 9.0 / 16.0 + 40.0), egui::Sense::click());
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.add_pick.1 == *exe, format!("{exe} · {title}")));
+                                let selected = self.add_pick.1 == *exe;
+                                let hover = resp.hovered();
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, if selected { nebula::accent().gamma_multiply(0.22) } else if hover { nebula::surface().gamma_multiply(1.4) } else { nebula::surface() });
+                                if selected {
+                                    p.rect_stroke(rect, 8.0, egui::Stroke::new(2.0, nebula::accent()), egui::StrokeKind::Inside);
+                                }
+                                let img = egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 6.0), egui::vec2(rect.width() - 12.0, tile_w * 9.0 / 16.0 - 6.0));
+                                p.rect_filled(img, 4.0, nebula::bg());
+                                let hwnd = hwnds.iter().find(|(e, _)| e == exe).map(|(_, h)| *h);
+                                // la miniatura la pinta Windows encima: solo si esta tarjeta es lo de arriba (sin menús encima)
+                                let on_top = ui.ctx().layer_id_at(img.center()) == Some(ui.layer_id());
+                                match hwnd {
+                                    Some(h) if on_top => {
+                                        self.thumb_req.push((h, px(img.shrink(2.0)), clip));
+                                        if !self.thumb_ok.contains(&h) {
+                                            p.text(img.center(), egui::Align2::CENTER_CENTER, "Minimizada", egui::FontId::proportional(12.0), nebula::muted());
+                                        }
+                                    }
+                                    _ => {
+                                        p.text(img.center(), egui::Align2::CENTER_CENTER, "Sin vista", egui::FontId::proportional(12.0), nebula::muted());
+                                    }
+                                }
+                                let name = exe.strip_suffix(".exe").unwrap_or(exe);
+                                let font = egui::FontId::proportional(13.0);
+                                let title_line: String = if title.chars().count() > 26 { title.chars().take(25).collect::<String>() + "…" } else { title.clone() };
+                                p.text(egui::pos2(rect.min.x + 8.0, img.max.y + 6.0), egui::Align2::LEFT_TOP, name, font, nebula::text());
+                                p.text(egui::pos2(rect.min.x + 8.0, img.max.y + 22.0), egui::Align2::LEFT_TOP, title_line, egui::FontId::proportional(11.0), nebula::muted());
+                                if resp.clicked() {
+                                    self.add_pick.1 = exe.clone();
+                                }
+                                if resp.double_clicked() {
+                                    (self.add_pick.1, add_now) = (exe.clone(), true);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+                self.add_now = add_now;
                 (!self.add_pick.1.is_empty()).then(|| format!("ventana {}", self.add_pick.1))
             }
             SrcKind::Camara => {
                 let list = self.camera_list();
-                egui::ComboBox::from_id_salt("anadir-camara").selected_text(if self.cam_pick.is_empty() { "La misma que las demás capas" } else { self.cam_pick.as_str() }).width(260.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.cam_pick, String::new(), "La misma que las demás capas");
-                    for c in &list {
-                        ui.selectable_value(&mut self.cam_pick, c.clone(), c);
-                    }
-                });
+                // la que ya usan otras capas sale como opción solo si hay alguna; si no, se elige de la lista
+                let used = s.canvases.iter().flat_map(|c| &c.1).any(|b| pretty(&b.name).0 == "camara");
+                if !used && self.cam_pick.is_empty()
+                    && let Some(first) = list.first()
+                {
+                    self.cam_pick = first.clone();
+                }
+                if list.is_empty() {
+                    ui.label(RichText::new("Buscando cámaras… (si no sale, revisa que esté conectada y que Windows deje usarla en Privacidad › Cámara)").color(nebula::muted()));
+                }
+                for c in &list {
+                    ui.radio_value(&mut self.cam_pick, c.clone(), c);
+                }
+                if used {
+                    ui.radio_value(&mut self.cam_pick, String::new(), "La misma que las demás capas");
+                }
                 ui.label(RichText::new("Las capturadoras HDMI (Elgato y otras UVC) salen aquí como una cámara más. Cada dispositivo se abre una vez; la resolución y los FPS (hasta 1080p60 o lo que dé) se eligen en Propiedades.").small().color(nebula::muted()));
                 Some(if self.cam_pick.is_empty() { "webcam".to_string() } else { format!("webcam {}", self.cam_pick) })
             }
@@ -690,7 +782,8 @@ impl Edit {
         let allowed = arg.is_some() && (!risky || self.confirm_live);
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
             ui.horizontal(|ui| {
-                if ui.add_enabled(allowed, primary("Añadir", nebula::accent()).min_size(egui::vec2(100.0, 30.0))).clicked()
+                let add_now = std::mem::take(&mut self.add_now) && allowed;
+                if (ui.add_enabled(allowed, primary("Añadir", nebula::accent()).min_size(egui::vec2(100.0, 30.0))).clicked() || add_now)
                     && let Some(arg) = &arg
                 {
                     let lanes: Vec<usize> = if self.add_to == usize::MAX { (0..s.previews.len()).collect() } else { vec![self.add_to.min(s.previews.len().saturating_sub(1))] };
@@ -709,7 +802,7 @@ impl Edit {
                     self.src_lane = l;
                     self.props_open = true;
                     self.props_wait = Some(Instant::now());
-                    (self.web_url, self.text, self.img_path, self.slide_paths, self.region) = Default::default();
+                    (self.web_url, self.text, self.img_path, self.slide_paths, self.region, self.win_filter) = Default::default();
                     self.confirm_live = false;
                     done = true;
                 }
@@ -1147,7 +1240,7 @@ impl Edit {
                 }
             }
         });
-        ui.label(RichText::new("Máximo rendimiento: vista previa a 10 FPS, escalado rápido y grabaciones más ligeras. Máxima calidad: escalado de calidad y grabaciones con más bitrate. La vista previa cambia al momento; el escalado y la grabación, al reiniciar el motor.").small().color(nebula::muted()));
+        ui.label(RichText::new("Máximo rendimiento: vista previa a 30 FPS, escalado rápido y grabaciones más ligeras. Máxima calidad: escalado de calidad y grabaciones con más bitrate. La vista previa cambia al momento; el escalado y la grabación, al reiniciar el motor.").small().color(nebula::muted()));
         if s.degraded > 0 {
             ui.label(RichText::new(if s.degraded == 1 { "Sobrecarga: la vista previa va a 10 FPS hasta que pase" } else { "Sobrecarga: vista previa apagada hasta que pase" }).small().color(nebula::PINK));
         }

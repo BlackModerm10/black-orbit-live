@@ -41,7 +41,8 @@ pub const CHANNELS: usize = 2;
 pub enum Device {
     /// Lo que suena por los altavoces/auriculares (juego, Discord, música…).
     DesktopOutput,
-    Microphone,
+    /// Un micrófono por su id de Windows; `None` = el predeterminado, y se cambia con él.
+    Microphone(Option<String>),
     /// Solo lo que suena desde una aplicación y sus procesos hijos (FUE-09), por nombre de ejecutable.
     /// Si no está abierta da silencio y se conecta sola cuando aparece.
     App(String),
@@ -201,7 +202,7 @@ fn capture_loop(dev: Device, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, taps
     let watched = match &dev {
         Device::App(exe) | Device::DesktopExcept(exe) => Some(exe.as_str()),
         Device::Web => Some(WEB_EXE),
-        Device::DesktopOutput | Device::Microphone | Device::Media => None,
+        Device::DesktopOutput | Device::Microphone(_) | Device::Media => None,
     };
     let mut ready = Some(ready);
     let mut lost = false;
@@ -211,7 +212,12 @@ fn capture_loop(dev: Device, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, taps
             // la app aún no está abierta (o se cerró): silencio hasta que aparezca
             if let Some(r) = ready.take() {
                 log::info!("audio: {} no está abierto; se conectará cuando se abra", watched.unwrap());
-                let _ = r.send(Ok(watched.unwrap().to_string()));
+                // el nombre que sale en el mezclador: dice qué es y que espera, no el ejecutable a secas
+                let shown = match &dev {
+                    Device::Web => "sonido de las capas web".to_string(),
+                    _ => format!("{} (cerrada: se conecta al abrirla)", watched.unwrap()),
+                };
+                let _ = r.send(Ok(shown));
             }
             let t = std::time::Instant::now();
             while t.elapsed() < WATCH_EVERY && !stop.load(Ordering::Relaxed) {
@@ -240,9 +246,10 @@ fn capture_loop(dev: Device, buf: &Mutex<VecDeque<f32>>, stop: &AtomicBool, taps
                 }
             }
             // sin micro al arrancar se sigue en silencio y se conecta cuando aparezca; sin escritorio no tiene sentido emitir
-            (Err(e), Some(r)) if matches!(dev, Device::Microphone) => {
-                log::warn!("audio: no hay micrófono ({}); se conectará cuando aparezca", e.message());
-                let _ = r.send(Ok("micrófono predeterminado".into()));
+            (Err(e), Some(r)) if matches!(dev, Device::Microphone(_)) => {
+                let what = if matches!(dev, Device::Microphone(Some(_))) { "el micrófono elegido" } else { "micrófono" };
+                log::warn!("audio: no está {what} ({}); se conectará cuando aparezca", e.message());
+                let _ = r.send(Ok(if matches!(dev, Device::Microphone(Some(_))) { "micrófono elegido (desconectado)" } else { "micrófono predeterminado" }.into()));
                 lost = true;
             }
             (Err(e), Some(_)) => return Err(e),
@@ -272,7 +279,7 @@ unsafe fn open(dev: &Device, pid: Option<u32>) -> Result<(Client, String)> {
             Device::Media => return Err(windows::Win32::Foundation::E_INVALIDARG.into()), // no es WASAPI: lo lleva media_loop
             Device::Web => {
                 let target = pid.unwrap_or_else(std::process::id);
-                (apps::activate_process_loopback(target, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?, "alertas (capas web)".into(), AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
+                (apps::activate_process_loopback(target, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?, "sonido de las capas web".into(), AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
             }
             Device::App(exe) | Device::DesktopExcept(exe) => {
                 let (mode, name) = match dev {
@@ -283,13 +290,27 @@ unsafe fn open(dev: &Device, pid: Option<u32>) -> Result<(Client, String)> {
                 // la notificación por evento es obligatoria en el loopback de proceso
                 (apps::activate_process_loopback(target, mode)?, name, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
             }
-            Device::DesktopOutput | Device::Microphone => {
+            Device::DesktopOutput | Device::Microphone(_) => {
                 let (flow, loopback) = match dev {
                     Device::DesktopOutput => (eRender, AUDCLNT_STREAMFLAGS_LOOPBACK),
                     _ => (eCapture, 0),
                 };
-                let (d, id) = default_endpoint(flow)?;
-                endpoint = Some((flow, id));
+                // uno elegido no sigue al predeterminado: si se desenchufa da error y se reintenta hasta que vuelva
+                let d = match dev {
+                    Device::Microphone(Some(id)) => {
+                        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                        let d = en.GetDevice(&windows::core::HSTRING::from(id.as_str()))?;
+                        if d.GetState()? != DEVICE_STATE_ACTIVE {
+                            return Err(windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult().into());
+                        }
+                        d
+                    }
+                    _ => {
+                        let (d, id) = default_endpoint(flow)?;
+                        endpoint = Some((flow, id));
+                        d
+                    }
+                };
                 let name = d
                     .OpenPropertyStore(STGM_READ)
                     .and_then(|p| p.GetValue(&PKEY_Device_FriendlyName))
@@ -351,6 +372,27 @@ struct Client {
     /// El dispositivo predeterminado con el que se abrió (no en las apps): si Windows cambia de
     /// predeterminado (p. ej. de altavoces a auriculares) se reabre con el nuevo (MIX-18, AUD-07).
     endpoint: Option<(EDataFlow, String)>,
+}
+
+/// Los micrófonos conectados: (id, nombre, es el predeterminado), en el orden de Windows.
+pub fn microphones() -> Result<Vec<(String, String, bool)>> {
+    unsafe {
+        // en un hilo ya iniciado con otro modelo da RPC_E_CHANGED_MODE, y COM sirve igual
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let default = default_endpoint(eCapture).map(|(_, id)| id).unwrap_or_default();
+        let list = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let mut out = Vec::new();
+        for i in 0..list.GetCount()? {
+            let d = list.Item(i)?;
+            let raw = d.GetId()?;
+            let id = raw.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as _));
+            let name = d.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(&PKEY_Device_FriendlyName)).map(|v| v.to_string()).unwrap_or_else(|_| id.clone());
+            out.push((id.clone(), name, id == default));
+        }
+        Ok(out)
+    }
 }
 
 /// El dispositivo predeterminado de `flow` y su id.
@@ -497,6 +539,48 @@ impl Mixer {
 
     pub fn set(&mut self, i: usize, ch: Channel) {
         self.sources[i].1 = ch;
+    }
+
+    /// Una fuente más, al final (sin parar la mezcla).
+    pub fn push(&mut self, source: Source, ch: Channel) {
+        self.sources.push((source, ch));
+        self.drift.push(Drift::default());
+        self.peaks.push(0.0);
+        self.levels.push(0.0);
+        self.ducks.push(None);
+        self.raw_drift.push(Drift::default());
+        self.raw_monitor.push(false);
+    }
+
+    /// Cambia el dispositivo de la fuente `i` (otro micro) y conserva sus ajustes; los filtros hay que volver a darlos.
+    pub fn replace(&mut self, i: usize, source: Source) {
+        source.set_raw(self.raw_monitor[i]);
+        self.sources[i].0 = source;
+        (self.drift[i], self.raw_drift[i], self.peaks[i]) = (Drift::default(), Drift::default(), 0.0);
+    }
+
+    /// Quita la fuente `i`; las de detrás pasan un puesto adelante.
+    pub fn remove(&mut self, i: usize) {
+        self.sources.remove(i);
+        self.drift.remove(i);
+        self.peaks.remove(i);
+        self.levels.remove(i);
+        self.raw_drift.remove(i);
+        self.raw_monitor.remove(i);
+        self.ducks.remove(i);
+        // el ducking que mandaba la quitada se suelta; los índices de detrás bajan uno
+        for d in &mut self.ducks {
+            match d {
+                Some((t, _)) if *t == i => *d = None,
+                Some((t, _)) if *t > i => *t -= 1,
+                _ => {}
+            }
+        }
+        self.solo = match self.solo {
+            Some(s) if s == i => None,
+            Some(s) if s > i => Some(s - 1),
+            s => s,
+        };
     }
 
     pub fn set_filters(&self, i: usize, filters: Vec<msa_core::FilterSlot>) {

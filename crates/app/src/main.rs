@@ -70,6 +70,8 @@ use windows::Win32::{
 const CONFIG_FILE: &str = "blackorbit.json";
 /// Carpeta de datos (en %APPDATA%) y de grabaciones (en Vídeos) de la app instalada.
 pub const DATA_DIR: &str = "Black Orbit Live";
+/// Título de la ventana principal (se busca por él para saber si está minimizada).
+const APP_TITLE: &str = "Black Orbit Live";
 /// Los datos están en %APPDATA%\Black Orbit Live (app instalada): las grabaciones nuevas van a Vídeos.
 static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `reiniciar-motor`: el motor se para y vuelve a arrancar con la configuración nueva sin cerrar la ventana
@@ -166,7 +168,7 @@ fn main() {
             engine_shared.lock().unwrap().ended = true;
         });
         let options = eframe::NativeOptions {
-            viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]).with_title("Black Orbit Live").with_icon(eframe::egui::IconData {
+            viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]).with_title(APP_TITLE).with_icon(eframe::egui::IconData {
                 rgba: include_bytes!("../../../assets/icono-64.rgba").to_vec(),
                 width: 64,
                 height: 64,
@@ -176,7 +178,7 @@ fn main() {
             ..Default::default()
         };
         let app_tx = tx.clone();
-        if let Err(e) = eframe::run_native("Black Orbit Live", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, app_tx))))) {
+        if let Err(e) = eframe::run_native(APP_TITLE, options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, app_tx))))) {
             error!("no se pudo abrir la ventana: {e}");
         }
         // al cerrar la ventana se para todo y se espera a que las grabaciones se cierren bien
@@ -282,30 +284,26 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
     let game_exe = game_spec.as_deref().and_then(|s| s.split_once(' ')).map(|(_, e)| e.to_string());
 
     // audio según la configuración: el escritorio es imprescindible; sin micrófono o sin una app se sigue
-    let (mut sources, mut ids) = (Vec::new(), Vec::new());
+    let mut audio_failed: std::collections::HashMap<String, AudioSpec> = Default::default();
+    let (mut sources, mut ids, mut specs) = (Vec::new(), Vec::new(), Vec::new());
     for a in &cfg.audio {
-        let started = match &a.kind {
-            SourceKind::DesktopOutput => Source::start(Device::DesktopOutput)?,
-            SourceKind::Microphone | SourceKind::App(_) | SourceKind::DesktopExcept(_) | SourceKind::Web | SourceKind::Media => {
-                let dev = match &a.kind {
-                    SourceKind::Web => Device::Web,
-                    SourceKind::Media => Device::Media,
-                    SourceKind::App(exe) => Device::App(exe.clone()),
-                    SourceKind::DesktopExcept(exe) => Device::DesktopExcept(exe.clone()),
-                    _ => Device::Microphone,
-                };
-                match Source::start(dev) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        warn!("audio «{}» no disponible ({})", a.id, e.message());
-                        continue;
-                    }
-                }
+        let started = match start_audio(a) {
+            Ok(m) => m,
+            Err(e) if a.kind == SourceKind::DesktopOutput => return Err(e.into()),
+            Err(e) => {
+                warn!("audio «{}» no disponible ({})", a.id, e.message());
+                // no se reintenta en marcha hasta que cambie (otro micro, por ejemplo)
+                audio_failed.insert(a.id.clone(), audio_spec(a));
+                continue;
             }
         };
         sources.push((started, channel(&cfg, a)));
         ids.push(a.id.clone());
+        specs.push(audio_spec(a));
     }
+    // fuentes de audio que se abren en marcha (otro micro, una nueva) en otro hilo: abrir WASAPI tarda
+    let (audio_tx, audio_rx) = mpsc::channel::<(String, AudioSpec, windows::core::Result<Source>)>();
+    let mut audio_opening: std::collections::HashMap<String, AudioSpec> = Default::default();
     let mut mixer = Mixer::new(sources);
     apply_mixer(&mut mixer, &cfg, &ids, &[]);
     let mut listen: Option<Monitor> = None;
@@ -410,7 +408,7 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
     let mut templates = msa_core::load_templates(Path::new(msa_core::TEMPLATES_FILE));
     let mut mix_peak = 0u16; // pico de la mezcla (tras el volumen) desde el último cambio
     info!(
-        "Comandos: vol <fuente> <0-200>, mute <fuente>, unmute <fuente>, balance <fuente> <-100…100>, mono/estereo <fuente>, escuchar/noescuchar <fuente>, filtro <fuente> <ruido|puerta|compresor|limitador|expansor|ecualizador|polaridad|autoganancia|ducking> <si|no>, filtro <fuente> ganancia <dB>, filtro-activar/mover/ajustar, filtros-copiar <origen> <destino>, filtros-preset <fuente> <voz|diadema|condensador|ninguno>, fuente-ocultar/fuente-mover, volumen-escena <escena> <fuente> <0-200|quitar>, solo <fuente|no>, escuchar-sin-filtros <fuente> si|no, maestro <0-200>, retraso <fuente> <ms>, ruta <fuente> <lienzo|destino> si|no, niveles, estado, destinos, iniciar/parar <destino|todo>, guardar (replay), escena <nombre> [transición] [ms], escena-nueva/duplicar/renombrar/mover/borrar/transicion, capa-nueva/mover/quitar/colocar (sin argumentos dicen su uso), transicion <ms|tipo>, transicion-archivo/punto/suavizado/lienzo, transicion-ya, animar, contador <nombre> +1|-1|<n>, silenciar <fuente> (alterna), undo, redo, foto, apps"
+        "Comandos: vol <fuente> <0-200>, mute <fuente>, unmute <fuente>, balance <fuente> <-100…100>, mono/estereo <fuente>, escuchar/noescuchar <fuente>, filtro <fuente> <ruido|puerta|compresor|limitador|expansor|ecualizador|polaridad|autoganancia|ducking> <si|no>, filtro <fuente> ganancia <dB>, filtro-activar/mover/ajustar, filtros-copiar <origen> <destino>, filtros-preset <fuente> <voz|diadema|condensador|ninguno>, fuente-ocultar/fuente-mover, micros, micro <fuente> <id|predeterminado>, audio-nueva <nombre> micro|app|escritorio-sin …, audio-quitar <fuente>, volumen-escena <escena> <fuente> <0-200|quitar>, solo <fuente|no>, escuchar-sin-filtros <fuente> si|no, maestro <0-200>, retraso <fuente> <ms>, ruta <fuente> <lienzo|destino> si|no, niveles, estado, destinos, iniciar/parar <destino|todo>, guardar (replay), escena <nombre> [transición] [ms], escena-nueva/duplicar/renombrar/mover/borrar/transicion, capa-nueva/mover/quitar/colocar (sin argumentos dicen su uso), transicion <ms|tipo>, transicion-archivo/punto/suavizado/lienzo, transicion-ya, animar, contador <nombre> +1|-1|<n>, silenciar <fuente> (alterna), undo, redo, foto, apps"
     );
     info!(
         "Escenas: {} (activa: {})",
@@ -462,6 +460,8 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
     let (mut thumb_drawn, mut thumb_asked) = (None::<String>, None::<String>);
     // modo gaming (GAM): con el juego delante, la vista previa se pausa y la ventana casi no se redibuja
     let mut gaming = false;
+    // la ventana minimizada (sin proyector): la vista previa no se copia, como en modo gaming
+    let mut ui_minimized = false;
     let mut preview_on = true;
     // GAM-10: intervalos (ms) entre fotogramas del juego, por segundo, de los últimos 5 s; último aviso de tirones
     let mut pace_win: std::collections::VecDeque<Vec<f64>> = Default::default();
@@ -485,6 +485,63 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
     let (prep_tx, prep_rx) = mpsc::channel::<Prepared>();
     'clock: for n in 0..total {
         n_ticks = n + 1;
+        // el mezclador sigue a la configuración: micro cambiado, fuente nueva o quitada (sin reiniciar el motor)
+        let mut audio_changed = false;
+        while let Ok((id, spec, opened)) = audio_rx.try_recv() {
+            audio_opening.remove(&id);
+            let wanted = cfg.audio.iter().find(|a| a.id == id);
+            match opened {
+                // la configuración cambió mientras se abría: se descarta y se vuelve a mirar abajo
+                Ok(_) if wanted.is_none_or(|a| audio_spec(a) != spec) => {}
+                Ok(src) => {
+                    info!("Audio «{id}»: {}", src.name);
+                    match ids.iter().position(|i| *i == id) {
+                        Some(i) => {
+                            mixer.replace(i, src);
+                            specs[i] = spec;
+                        }
+                        None => {
+                            mixer.push(src, channel(&cfg, wanted.unwrap()));
+                            ids.push(id);
+                            specs.push(spec);
+                        }
+                    }
+                    audio_changed = true;
+                }
+                Err(e) => {
+                    warn!("audio «{id}» no disponible ({})", e.message());
+                    audio_failed.insert(id, spec);
+                }
+            }
+        }
+        if n % 10 == 0 {
+            while let Some(i) = ids.iter().position(|id| !cfg.audio.iter().any(|a| &a.id == id)) {
+                info!("Audio «{}» quitado del mezclador", ids[i]);
+                mixer.remove(i);
+                ids.remove(i);
+                specs.remove(i);
+                audio_changed = true;
+            }
+            // una que falló y se quitó vuelve a intentarse si se añade otra vez (p. ej. con Deshacer)
+            audio_failed.retain(|id, _| cfg.audio.iter().any(|a| &a.id == id));
+            for a in &cfg.audio {
+                let spec = audio_spec(a);
+                let running = ids.iter().position(|id| *id == a.id).map(|i| &specs[i]);
+                if running == Some(&spec) || audio_opening.get(&a.id) == Some(&spec) || audio_failed.get(&a.id) == Some(&spec) {
+                    continue;
+                }
+                audio_failed.remove(&a.id);
+                audio_opening.insert(a.id.clone(), spec.clone());
+                let (tx, a) = (audio_tx.clone(), a.clone());
+                std::thread::spawn(move || {
+                    let opened = start_audio(&a);
+                    let _ = tx.send((a.id, spec, opened));
+                });
+            }
+        }
+        if audio_changed {
+            apply_mixer(&mut mixer, &cfg, &ids, &outputs);
+        }
         // se instala solo si nadie cambió esa escena mientras tanto
         while let Ok((li, sid, layers, prep)) = prep_rx.try_recv() {
             let lane = &mut lanes[li];
@@ -569,8 +626,8 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
         });
         // la prueba de impacto manda sobre la vista previa y la codificación; si no, el perfil y la sobrecarga
         let phase = impact.as_ref().map(|i| IMPACT_PHASES[i.0]);
-        let preview_fps = if degrade >= 1 { 10 } else { cfg.video.profile.preview_fps() };
-        let show_preview = phase.map_or(preview_on && !gaming && degrade < 2, |p| p.0);
+        let preview_fps = if degrade >= 1 { 10 } else { cfg.video.profile.preview_fps(FPS) };
+        let show_preview = phase.map_or(preview_on && !gaming && !ui_minimized && degrade < 2, |p| p.0);
         let preview_tick = ui.is_some() && n % (FPS / preview_fps).max(1) == 0 && show_preview;
         // un codificador quiere fotograma si algún destino suyo emite y le toca (180 → 60: uno de cada tres)
         let live: Vec<(usize, usize)> = dests.iter().filter(|d| d.out.is_some()).map(|d| (d.lane, d.enc)).collect();
@@ -887,6 +944,13 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                         info!("  {} {id} ({name})", meter(*level));
                     }
                     info!("  {} MEZCLA | {} muestras saturadas", meter(mixer.master_level), mixer.clipped);
+                    continue;
+                }
+                Ok(Command::ListMics) => {
+                    match audio::microphones() {
+                        Ok(v) => v.iter().for_each(|(id, name, default)| info!("  {name}{}: {id}", if *default { " (predeterminado)" } else { "" })),
+                        Err(e) => warn!("no se pudo listar los micrófonos: {e}"),
+                    }
                     continue;
                 }
                 Ok(Command::ListApps) => {
@@ -1775,6 +1839,7 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
                     _ => false,
                 })
             });
+            ui_minimized = ui.as_ref().is_some_and(|u| !u.lock().unwrap().projector_open) && capture::own_window_minimized(APP_TITLE);
             let now = game_front && (ui.is_none() || !capture::own_window_visible_beside_foreground());
             if now != gaming {
                 gaming = now;
@@ -1873,8 +1938,11 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
             }
             sh.thumbs.retain(|t| cfg.scenes.iter().any(|s| s.id == t.0));
             // los medidores al ritmo de la vista previa (el resto del estado va a 10 Hz y se veían a saltos)
-            for (row, level) in sh.audio.iter_mut().zip(&mixer.levels) {
-                row.level = *level;
+            // por id: `sh.audio` va en el orden de la configuración y el mezclador en el suyo
+            for row in sh.audio.iter_mut() {
+                if let Some(i) = ids.iter().position(|id| *id == row.id) {
+                    row.level = mixer.levels[i];
+                }
             }
             sh.master = mixer.master_level;
             // la ventana se dibuja cuando hay imagen nueva: con su propio temporizador iba desfasada y daba tirones
@@ -1967,34 +2035,39 @@ fn run(args: Vec<String>, command_tx: mpsc::Sender<String>, commands: &mpsc::Rec
             sh.transition = cfg.general_transition();
             sh.canvas_transitions = cfg.canvases.iter().map(|c| (c.id.clone(), c.transition.clone())).collect();
             sh.scene_transitions = cfg.scenes.iter().map(|s| (s.id.clone(), s.transition.clone())).collect();
-            sh.audio = ids
+            // en el orden de la configuración (MIX-14), también las que aún se abren o no se pudieron abrir: así se
+            // pueden quitar o cambiar de micro desde el mezclador
+            let names: Vec<&str> = mixer.names().collect();
+            sh.audio = cfg
+                .audio
                 .iter()
-                .zip(mixer.names())
-                .zip(&mixer.levels)
-                .enumerate()
-                .map(|(i, ((id, name), level))| {
-                    let a = cfg.audio.iter().find(|a| &a.id == id);
+                .map(|a| {
+                    let i = ids.iter().position(|id| *id == a.id);
+                    let name = match i {
+                        Some(i) => names[i].to_string(),
+                        None if audio_opening.contains_key(&a.id) => "Conectando…".into(),
+                        None => "No disponible".into(),
+                    };
                     ui::AudioRow {
-                        id: id.clone(),
-                        name: name.to_string(),
-                        level: *level,
-                        volume: a.map_or(1.0, |a| a.volume),
-                        muted: a.is_some_and(|a| a.muted),
-                        balance: a.map_or(0.0, |a| a.balance),
-                        mono: a.is_some_and(|a| a.mono),
-                        monitor: a.is_some_and(|a| a.monitor),
-                        delay_ms: a.map_or(0, |a| a.delay_ms),
-                        filters: a.map_or(Vec::new(), |a| a.filters.clone()),
-                        hidden: a.is_some_and(|a| a.hidden_in_mixer),
-                        mic: a.is_some_and(|a| a.kind == SourceKind::Microphone),
-                        solo: mixer.solo == Some(i),
-                        raw_monitor: mixer.raw_monitor[i],
-                        scene_volume: cfg.scene(&cfg.active_scene).ok().and_then(|s| s.volumes.get(id).copied()),
+                        id: a.id.clone(),
+                        name,
+                        level: i.map_or(0.0, |i| mixer.levels[i]),
+                        volume: a.volume,
+                        muted: a.muted,
+                        balance: a.balance,
+                        mono: a.mono,
+                        monitor: a.monitor,
+                        delay_ms: a.delay_ms,
+                        filters: a.filters.clone(),
+                        hidden: a.hidden_in_mixer,
+                        mic: a.kind == SourceKind::Microphone,
+                        device: a.device.clone(),
+                        solo: i.is_some() && mixer.solo == i,
+                        raw_monitor: i.is_some_and(|i| mixer.raw_monitor[i]),
+                        scene_volume: cfg.scene(&cfg.active_scene).ok().and_then(|s| s.volumes.get(&a.id).copied()),
                     }
                 })
                 .collect();
-            // en el orden de la configuración (MIX-14): el del motor es el del arranque
-            sh.audio.sort_by_key(|r| cfg.audio.iter().position(|a| a.id == r.id));
             sh.master = mixer.master_level;
             sh.replay = dests.iter().any(|d| d.replay_secs > 0);
             if dests.iter().any(|d| d.records() && d.out.is_some()) {
@@ -2961,6 +3034,12 @@ mod tests {
         assert!(matches!(parse_command("solo no"), Ok(Command::Solo(None))));
         assert!(matches!(parse_command("escuchar-sin-filtros mic si"), Ok(Command::RawMonitor(s, true)) if s == "mic"));
         assert!(matches!(parse_command("fuente-ocultar alertas si"), Ok(Command::Do(Action::SetMixerHidden { hidden: true, .. }))));
+        assert!(matches!(parse_command("micro mic predeterminado"), Ok(Command::Do(Action::SetAudioDevice { device: None, .. }))));
+        assert!(matches!(parse_command("micro mic {0.0.1.00000000}.{x}"), Ok(Command::Do(Action::SetAudioDevice { device: Some(_), .. }))));
+        assert!(matches!(parse_command("audio-nueva discord app Discord.exe"), Ok(Command::Do(Action::AddAudioSource { source: AudioSource { kind: SourceKind::App(_), .. }, .. }))));
+        assert!(matches!(parse_command("audio-nueva mic-2 micro {0.0.1.00000000}.{x}"), Ok(Command::Do(Action::AddAudioSource { source: AudioSource { device: Some(_), .. }, .. }))));
+        assert!(parse_command("audio-nueva x app").is_err());
+        assert!(matches!(parse_command("audio-quitar mic"), Ok(Command::Do(Action::RemoveAudioSource { .. }))));
         assert!(matches!(parse_command("volumen-escena pausa mic 50%"), Ok(Command::Do(Action::SetSceneVolume { volume: Some(v), .. })) if v == 0.5));
         assert!(matches!(parse_command("volumen-escena pausa mic quitar"), Ok(Command::Do(Action::SetSceneVolume { volume: None, .. }))));
         assert!(parse_command("volumen-escena pausa mic mucho").is_err());
@@ -3069,3 +3148,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Qué abre una fuente de audio: si cambia (otro micro) hay que reabrirla.
+type AudioSpec = (SourceKind, Option<String>);
+
+fn audio_spec(a: &msa_core::AudioSource) -> AudioSpec {
+    (a.kind.clone(), a.device.clone())
+}
+
+/// Abre la captura de una fuente de audio de la configuración.
+fn start_audio(a: &msa_core::AudioSource) -> windows::core::Result<Source> {
+    Source::start(match &a.kind {
+        SourceKind::DesktopOutput => Device::DesktopOutput,
+        SourceKind::Microphone => Device::Microphone(a.device.clone()),
+        SourceKind::Web => Device::Web,
+        SourceKind::Media => Device::Media,
+        SourceKind::App(exe) => Device::App(exe.clone()),
+        SourceKind::DesktopExcept(exe) => Device::DesktopExcept(exe.clone()),
+    })
+}
+

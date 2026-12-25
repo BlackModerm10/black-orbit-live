@@ -46,7 +46,8 @@ pub type Camera = (String, (u32, u32), f32, Vec<(u32, u32, u32)>, Vec<String>);
 /// Valores de Propiedades que se están editando.
 type Props = (usize, usize, [i32; 4], [u32; 4], f32, Instant, f32, [f32; 4], [f32; 3], [f32; 2]);
 /// Listas de los selectores (ventanas, apps) y cuándo se pidieron.
-type Pickers = Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>, Vec<String>)>>;
+/// …y la ventana de cada ejecutable (HWND), para su miniatura.
+type Pickers = Arc<Mutex<(Vec<String>, Vec<(String, String)>, Option<Instant>, Vec<String>, Vec<(String, isize)>)>>;
 
 #[derive(Default, Clone)]
 pub struct Shared {
@@ -148,6 +149,8 @@ pub struct Shared {
     pub templates: Vec<String>,
     /// La ventana Multiview está abierta (EST-07): el motor dibuja entonces una miniatura de cada escena…
     pub multiview: bool,
+    /// Hay un proyector abierto: con la ventana minimizada la vista previa sigue haciendo falta.
+    pub projector_open: bool,
     /// …que deja aquí, como `previews` pero con el nombre de la escena.
     pub thumbs: Vec<Preview>,
     /// Por destino: fuentes visibles de su lienzo y audio que se oye en él con la escena al aire (EST-10).
@@ -585,7 +588,7 @@ pub struct LayerBox {
     pub text: Option<(String, f32, [f32; 4], bool)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AudioRow {
     pub id: String,
     pub name: String,
@@ -606,6 +609,8 @@ pub struct AudioRow {
     pub hidden: bool,
     /// Es un micrófono: el engranaje ofrece los presets de voz.
     pub mic: bool,
+    /// El micrófono elegido (id de Windows); `None` = el predeterminado.
+    pub device: Option<String>,
     /// Es la única que suena por los auriculares.
     pub solo: bool,
     /// Se escucha sin filtros por los auriculares.
@@ -684,11 +689,31 @@ pub struct App {
     started: Option<Instant>,
     /// Avisos flotantes abajo a la derecha: es error, texto, cuándo llegó y cuántas veces seguidas.
     toasts: Vec<(bool, String, Instant, u32)>,
+    /// Miniaturas en vivo de ventanas (DWM), dibujadas sobre la ventana de la interfaz con ese título.
+    thumbs: Option<(String, capture::Thumbs)>,
     /// Servidor de control remoto en marcha y con qué puerto, red y contraseña (None si no se pudo abrir).
     remote: Option<((u16, bool, String), Option<crate::remote::Server>)>,
 }
 
 impl App {
+    /// Las miniaturas de ventanas que pidió la interfaz: se dibujan (o se quitan) al final de cada fotograma.
+    fn live_thumbs(&mut self) {
+        let req = std::mem::take(&mut self.edit.thumb_req);
+        if req.is_empty() {
+            self.thumbs = None;
+            return;
+        }
+        let dest = self.edit.thumb_dest.clone();
+        if self.thumbs.as_ref().is_none_or(|t| t.0 != dest) {
+            // la ventana aparte tarda un fotograma en existir: se vuelve a buscar en el siguiente
+            let Some(hwnd) = capture::own_window_titled(&dest) else { return };
+            self.thumbs = Some((dest, capture::Thumbs::new(hwnd)));
+        }
+        let thumbs = &mut self.thumbs.as_mut().unwrap().1;
+        self.edit.thumb_ok = req.iter().filter_map(|(src, area, clip)| thumbs.show(*src, *area, *clip).map(|_| *src)).collect();
+        thumbs.finish();
+    }
+
     /// Avisos y errores del log como tarjetas flotantes (6 s; los errores, 12 s), sin tener que abrir el log.
     fn toasts(&mut self, ctx: &egui::Context) {
         for (err, text) in std::mem::take(&mut *crate::diag::ALERTS.lock().unwrap()) {
@@ -856,7 +881,7 @@ impl App {
                 edit.open_panel(i);
             }
         }
-        Self { shared, tx, textures: Vec::new(), studio_textures: Vec::new(), thumb_textures: HashMap::new(), vols: HashMap::new(), edit, live_since: None, rec_since: None, started: None, toasts: Vec::new(), remote: None }
+        Self { shared, tx, textures: Vec::new(), studio_textures: Vec::new(), thumb_textures: HashMap::new(), vols: HashMap::new(), edit, live_since: None, rec_since: None, started: None, toasts: Vec::new(), thumbs: None, remote: None }
     }
 
     /// Arranca, para o reinicia el servidor de control remoto cuando cambian sus ajustes.
@@ -894,7 +919,6 @@ enum SrcKind {
 }
 
 impl SrcKind {
-    const ALL: [SrcKind; 10] = [SrcKind::Pantalla, SrcKind::Ventana, SrcKind::Camara, SrcKind::Web, SrcKind::Imagen, SrcKind::Presentacion, SrcKind::Video, SrcKind::Escena, SrcKind::Texto, SrcKind::Color];
     fn label(self) -> &'static str {
         match self {
             SrcKind::Pantalla => "Captura de pantalla",
@@ -909,6 +933,67 @@ impl SrcKind {
             SrcKind::Color => "Color",
         }
     }
+
+    /// Una línea que dice para qué sirve, en el menú de añadir.
+    fn hint(self) -> &'static str {
+        match self {
+            SrcKind::Pantalla => "Un monitor entero o una parte",
+            SrcKind::Ventana => "Lo mejor para juegos: solo esa ventana, sin notificaciones",
+            SrcKind::Camara => "Webcam o capturadora HDMI",
+            SrcKind::Web => "Alertas, chat, overlays de tosu o cualquier página",
+            SrcKind::Imagen => "Logo, marco o fondo (PNG, JPG, GIF…)",
+            SrcKind::Video => "Un archivo que se repite, o una lista",
+            SrcKind::Presentacion => "Varias imágenes, una tras otra",
+            SrcKind::Escena => "Otra escena dentro de esta (cámara con marco…)",
+            SrcKind::Texto => "Títulos, hora, contadores…",
+            SrcKind::Color => "Un fondo de un color",
+        }
+    }
+
+    /// Su icono en `kind_icon`.
+    fn icon(self) -> &'static str {
+        match self {
+            SrcKind::Pantalla => "pantalla",
+            SrcKind::Ventana => "ventana",
+            SrcKind::Camara => "camara",
+            SrcKind::Web => "web",
+            SrcKind::Imagen | SrcKind::Presentacion => "imagen",
+            SrcKind::Video => "video",
+            SrcKind::Escena => "escena",
+            SrcKind::Texto => "texto",
+            SrcKind::Color => "color",
+        }
+    }
+}
+
+/// Menú de añadir fuente: por grupos, cada una con su icono y para qué sirve. Devuelve la elegida.
+fn source_menu(ui: &mut egui::Ui) -> Option<SrcKind> {
+    ui.set_min_width(300.0);
+    let mut picked = None;
+    for (title, kinds) in [
+        ("Capturar", &[SrcKind::Ventana, SrcKind::Pantalla, SrcKind::Camara][..]),
+        ("Archivos", &[SrcKind::Imagen, SrcKind::Video, SrcKind::Presentacion][..]),
+        ("Otros", &[SrcKind::Web, SrcKind::Texto, SrcKind::Color, SrcKind::Escena][..]),
+    ] {
+        ui.label(RichText::new(title).small().color(nebula::muted()));
+        for &k in kinds {
+            let r = row(ui, 38.0, false, egui::Sense::click(), |ui| {
+                kind_icon(ui, k.icon(), nebula::accent_text());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(egui::Label::new(RichText::new(k.label()).color(nebula::text())).selectable(false));
+                    ui.add(egui::Label::new(RichText::new(k.hint()).small().color(nebula::muted())).selectable(false));
+                });
+            });
+            // para lectores de pantalla (y la automatización de Windows): es un botón con su nombre
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, k.label()));
+            if r.clicked() {
+                picked = Some(k);
+            }
+        }
+        ui.add_space(4.0);
+    }
+    picked
 }
 
 /// Nombre legible de una capa a partir del que da el motor («ventana osu!.exe» → «osu!.exe»), y su tipo.
@@ -1343,6 +1428,16 @@ pub struct Edit {
     add_kind: Option<SrcKind>,
     add_to: usize,
     add_pick: (usize, String),
+    /// Buscador del selector de ventanas.
+    win_filter: String,
+    /// Doble clic en una tarjeta: se añade sin pulsar «Añadir».
+    add_now: bool,
+    /// Miniaturas en vivo que pide la interfaz en este fotograma: (ventana, dónde, recorte), en píxeles de la
+    /// ventana de la interfaz titulada `thumb_dest` (la de «Añadir» es una ventana de Windows aparte).
+    thumb_req: Vec<(isize, [i32; 4], [i32; 4])>,
+    thumb_dest: String,
+    /// Ventanas cuya miniatura se vio en el fotograma anterior (las demás muestran su aviso).
+    thumb_ok: std::collections::HashSet<isize>,
     img_path: String,
     /// «Solo una región» de la pantalla al añadirla: x, y, ancho y alto en píxeles de la pantalla.
     region: Option<[u32; 4]>,
@@ -1533,6 +1628,7 @@ impl eframe::App for App {
                 self.studio_textures.clear();
             }
             s.multiview = self.edit.multiview;
+            s.projector_open = self.edit.projector.is_some();
             let have = &self.thumb_textures;
             let thumbs: Vec<Preview> = s.thumbs.iter_mut().filter(|t| !t.2.is_empty() && have.get(&t.0).is_none_or(|h| h.1 != t.3)).map(|t| (t.0.clone(), t.1, std::mem::take(&mut t.2), t.3)).collect();
             if s.thumbs.is_empty() {
@@ -1698,6 +1794,7 @@ impl eframe::App for App {
         self.multiview_window(ctx, &s, &mut cmds);
         drop(s);
         self.projector(ctx);
+        self.live_thumbs();
         for c in cmds {
             let _ = self.tx.send(c);
         }
@@ -1849,4 +1946,35 @@ mod tests {
         // estirando el lado de arriba, el borde derecho cerca de 1920 no se pega
         assert_eq!(snap([1715, 3, 200, 100], Some(T), &xs, &ys, 8.0), ([1715, 0, 200, 103], None, Some(0.0)));
     }
+
+    #[test]
+    fn places_a_layer_in_a_corner_or_half() {
+        use canvas::{Spot, place};
+        // una cámara pequeña conserva su tamaño, con 27 px de margen en 1920×1080
+        assert_eq!(place((1920, 1080), (480, 270), Spot::Corner(true, true)), [1413, 783, 480, 270]);
+        assert_eq!(place((1920, 1080), (480, 270), Spot::Corner(false, false)), [27, 27, 480, 270]);
+        // a lienzo completo no se notaría: pasa a un cuarto del ancho con su forma
+        assert_eq!(place((1920, 1080), (1920, 1080), Spot::Corner(true, false)), [1413, 27, 480, 270]);
+        assert_eq!(place((1920, 1080), (480, 270), Spot::Half(true)), [960, 0, 960, 1080]);
+    }
+
+    #[test]
+    fn a_new_camera_goes_to_a_corner() {
+        // horizontal: abajo a la derecha, un cuarto del ancho en 16:9; vertical: la franja de arriba
+        let r = crate::commands::webcam_spot(1920, 1080);
+        assert_eq!((r.x, r.y, r.w, r.h), (1392, 762, 480, 270));
+        let r = crate::commands::webcam_spot(1080, 1920);
+        assert_eq!((r.x, r.y, r.w, r.h), (0, 0, 1080, 607));
+    }
+
+    #[test]
+    fn audio_ids_for_new_sources() {
+        assert_eq!(panels::audio_id_of("Discord.exe"), "discord");
+        assert_eq!(panels::audio_id_of("osu!.exe"), "osu");
+        let mut s = Shared::default();
+        s.audio = vec![AudioRow { id: "mic".into(), ..Default::default() }];
+        assert_eq!(panels::free_audio_id(&s, "mic"), "mic-2");
+        assert_eq!(panels::free_audio_id(&s, "discord"), "discord");
+    }
 }
+

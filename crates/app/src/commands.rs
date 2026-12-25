@@ -225,7 +225,15 @@ pub(super) fn scenes_action(cfg: &msa_core::Config, line: &str) -> Result<Action
                     let source = source_of(kind, arg)?;
                     // las capas nuevas van arriba de todo; texto, imagen y color en un recuadro para que no tapen el lienzo
                     let (w, h) = cfg.canvases.iter().find(|c| c.id == canvas).map(|c| (c.width as i32, c.height as i32)).unwrap();
-                    let rect = matches!(source, Visual::Text { .. } | Visual::Image { .. } | Visual::Slideshow { .. } | Visual::Color { .. }).then(|| msa_core::Rect { x: w / 4, y: h / 4, w: w / 2, h: h / 2 });
+                    let rect = if matches!(source, Visual::Text { .. } | Visual::Image { .. } | Visual::Slideshow { .. } | Visual::Color { .. }) {
+                        Some(msa_core::Rect { x: w / 4, y: h / 4, w: w / 2, h: h / 2 })
+                    } else if matches!(source, Visual::Webcam { .. }) && !layers.is_empty() {
+                        // encima de otra cosa (el juego), la cámara va donde se suele poner y no tapándolo todo:
+                        // abajo a la derecha en horizontal y arriba, a lo ancho, en vertical
+                        Some(webcam_spot(w, h))
+                    } else {
+                        None
+                    };
                     layers.push(msa_core::Layer { source, rect, opacity: 1.0, crop: None, rotation: 0.0, flip: false, locked: false, hidden: false, color: None, key: None, frame: None, stretch: false, fill: false, fx: Default::default(), name: None });
                 }
                 "capa-quitar" => {
@@ -421,6 +429,8 @@ pub(super) enum Command {
     Redo,
     Snapshot,
     ListApps,
+    /// Los micrófonos conectados, con su id (para `micro`).
+    ListMics,
     Levels,
     /// Activa, quita o ajusta (ganancia) un filtro; se traduce a SetFilters con la cadena entera.
     Filter { source: String, name: String, value: String },
@@ -806,6 +816,17 @@ pub(super) fn platform_profile(id: &str) -> &'static str {
     }
 }
 
+/// Dónde va una cámara añadida sobre otras capas en un lienzo de `w`×`h`: una esquina en 16:9 en horizontal (un
+/// cuarto del ancho, con margen) y la franja de arriba en vertical.
+pub(super) fn webcam_spot(w: i32, h: i32) -> msa_core::Rect {
+    if h > w {
+        return msa_core::Rect { x: 0, y: 0, w, h: w * 9 / 16 };
+    }
+    let (cw, margin) = (w / 4, w / 40);
+    let ch = cw * 9 / 16;
+    msa_core::Rect { x: w - cw - margin, y: h - ch - margin, w: cw, h: ch }
+}
+
 pub(super) fn parse_command(line: &str) -> Result<Command, String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let source = |i: usize| {
@@ -852,6 +873,31 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
                 _ => return Err("uso: fuente-ocultar <fuente> si|no (oculta en el mezclador; sigue sonando)".into()),
             },
         }),
+        Some("micro") => Command::Do(Action::SetAudioDevice {
+            source: source(1)?,
+            device: match words.get(2).copied() {
+                Some("predeterminado") => None,
+                Some(id) => Some(id.to_string()),
+                None => return Err("uso: micro <fuente> <id del dispositivo|predeterminado> (los ids salen con «micros»)".into()),
+            },
+        }),
+        Some("audio-nueva") => {
+            const USE: &str = "uso: audio-nueva <nombre> micro [id del dispositivo] | app <ejecutable> | escritorio-sin <ejecutable>";
+            let id = words.get(1).ok_or(USE)?.to_string();
+            let kind = match (words.get(2).copied(), words.get(3)) {
+                (Some("micro"), _) => SourceKind::Microphone,
+                (Some("app"), Some(exe)) => SourceKind::App(exe.to_string()),
+                (Some("escritorio-sin"), Some(exe)) => SourceKind::DesktopExcept(exe.to_string()),
+                _ => return Err(USE.into()),
+            };
+            let mut a = msa_core::AudioSource::new(&id, kind);
+            if a.kind == SourceKind::Microphone {
+                a.device = words.get(3).map(|d| d.to_string());
+            }
+            Command::Do(Action::AddAudioSource { source: a, at: usize::MAX })
+        }
+        Some("audio-quitar") => Command::Do(Action::RemoveAudioSource { id: source(1)? }),
+        Some("micros") => Command::ListMics,
         Some("volumen-escena") => {
             const USE: &str = "uso: volumen-escena <escena> <fuente> <0-200|quitar>";
             let v = words.get(3).ok_or(USE)?;

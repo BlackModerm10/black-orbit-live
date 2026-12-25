@@ -2,6 +2,17 @@
 
 ## Sin publicar (camino a 0.2.0)
 
+### Fluidez y facilidad de uso (diciembre)
+- Vista previa a los FPS del lienzo (hasta 60; 30 en el perfil Rendimiento) y sin saltos: tres copias en cola y se leen en orden. Medido: 60 de 60 imágenes por segundo, hueco máximo 18 ms.
+- Con la ventana minimizada (sin proyector abierto) la vista previa se para: unos 2–6 % de CPU en vez de 15–19 %.
+- Nuevo menú «Añadir fuente», agrupado (Capturar, Archivos, Otros) y con una línea de ayuda en cada opción.
+- Elegir ventana con miniaturas en vivo (de Windows, sin tocar el juego), buscador y doble clic para añadir; pantallas en un esquema de monitores clicable.
+- Una cámara nueva sobre otras capas va sola a una esquina (abajo a la derecha en horizontal, arriba en vertical).
+- «Colocar» en el menú de una capa: esquinas y mitades en un clic.
+- Mezclador: elegir el micrófono en la propia fila, añadir micros o apps con «+» y quitar fuentes, todo en marcha, sin reiniciar y con Deshacer (comandos `micros`, `micro`, `audio-nueva`, `audio-quitar`).
+- Arreglado: tras mover una fuente de audio, los medidores podían verse en la fila equivocada.
+- Grupos de destinos en un botón: la columna ya no se ensancha ni corta los botones «Conectar».
+
 ### Emisión y multistream
 - Bitrate adaptativo por emisión: baja en escalones si la red no da abasto y vuelve a subir solo (MUL-13).
 - Prioridad por destino y límite total de subida (MUL-14, MUL-15).
